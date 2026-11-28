@@ -12,6 +12,7 @@ episode, so rewatching costs nothing.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -26,7 +27,7 @@ from .transcriber import Engine, is_hallucination, normalise
 log = logging.getLogger(__name__)
 
 # Bump when the transcription recipe improves: saved episodes get redone.
-LOOKAHEAD_VERSION = 3
+LOOKAHEAD_VERSION = 4
 WINDOW_S = 45.0
 TAIL_S = 4.0  # redo the last seconds of a window in the next one
 MERGE_GAP_S = 0.3
@@ -42,8 +43,26 @@ STOCK_PHRASES = (
     "we ll see you next time", "see you in the next", "thanks for listening",
 )
 # Bare grunts: in a clip of fight noise they are usually just that, noise.
-INTERJECTIONS = {"hmm", "hm", "mm", "huh", "uh", "um", "ah", "oh", "eh", "ha", "oop"}
-CLIP_MIN_LOGPROB = -0.8
+INTERJECTIONS = {
+    "hmm", "hm", "mm", "huh", "uh", "um", "ah", "oh", "eh", "ha", "oop", "hmph", "heh", "hah", "ugh", "gah", "argh",
+}
+CLIP_MIN_LINE_S = 0.3  # a clip line shorter than this is a click Whisper put words on
+# Confidence of a clip's line = mean probability of its words. Whisper's
+# avg_logprob is shared by every line of a clip, so one scream drags a clear
+# line down with it ("YAAAHHH! / Wait! Time out!").
+CLIP_MIN_WORD_P = 0.6
+CLIP_MIN_WORD_P_IF_EN = 0.4  # ...when the clip itself clearly sounds English
+CLIP_EN_P = 0.7
+CLIP_FLOOR_LOGPROB = -1.6
+SCREAM = re.compile(r"([a-z])\1\1", re.IGNORECASE)  # "YAAAHHH", "Arrraa"
+NON_LATIN = re.compile(r"[぀-ヿ㐀-鿿가-힯]")
+
+
+
+def word_p(seg) -> float:
+    """Mean probability of a segment's words: how sure Whisper is of this line."""
+    probs = [w.probability for w in (seg.words or []) if w.word.strip()]
+    return sum(probs) / len(probs) if probs else 0.0
 
 
 SENTENCE_END = (".", "?", "!", "…", '."', '?"', '!"')
@@ -289,20 +308,30 @@ class Lookahead:
         return np.concatenate(parts), playlist.segments[first].start
 
     @staticmethod
-    def _lines_from(segments, offset: float, *, strict: bool = False) -> list[tuple[float, float, str, list[dict]]]:
+    def _lines_from(
+        segments, offset: float, *, strict: bool = False, en_p: float = 0.0
+    ) -> list[tuple[float, float, str, list[dict]]]:
+        """Caption lines from Whisper segments. `strict` is for short clips of
+        fight noise and music, where Whisper guesses: only confident lines."""
         out: list[tuple[float, float, str, list[dict]]] = []
-        texts = [seg.text.strip().lower() for seg in segments]
-        for seg in segments:
-            if is_hallucination(seg.text.strip()):
+        texts = [normalise(seg.text) for seg in segments]
+        for seg, norm in zip(segments, texts):
+            if is_hallucination(seg.text.strip()) or not norm:
                 continue
             if seg.no_speech_prob > 0.6 and seg.avg_logprob < -1.0:
                 continue
-            if strict and (seg.avg_logprob < CLIP_MIN_LOGPROB or seg.no_speech_prob > 0.5):
-                continue  # a clip of noise or music: only confident speech
-            if strict and texts.count(seg.text.strip().lower()) >= 3:
-                continue  # the same words looping ("Hmm? Hmm? Hmm?")
-            if strict and (normalise(seg.text) in STOCK_PHRASES or normalise(seg.text) in INTERJECTIONS):
-                continue
+            if norm in STOCK_PHRASES or NON_LATIN.search(seg.text):
+                continue  # Whisper's filler for noise; a Japanese song
+            if texts.count(norm) >= (2 if strict else 3):
+                continue  # the same words looping ("Hmm? Hmm? Hmm?"), or a chorus
+            if strict:
+                if seg.no_speech_prob > 0.5 or seg.avg_logprob < CLIP_FLOOR_LOGPROB:
+                    continue
+                tokens = norm.split()
+                if all(t in INTERJECTIONS for t in tokens) or (len(tokens) == 1 and SCREAM.search(norm)):
+                    continue  # grunts and screams
+                if word_p(seg) < (CLIP_MIN_WORD_P_IF_EN if en_p >= CLIP_EN_P else CLIP_MIN_WORD_P):
+                    continue
             if seg.compression_ratio > 2.4:
                 continue  # still repetitive after the temperature fallback
             words = [
@@ -315,6 +344,8 @@ class Lookahead:
                 # A lone word without punctuation ("The", "Is") is a cut-off fragment;
                 # real one-word lines ("Interesting.", "No!") end with punctuation.
                 if len(group) == 1 and not text.endswith(SENTENCE_END + (",",)):
+                    continue
+                if strict and group[-1]["e"] - group[0]["s"] < CLIP_MIN_LINE_S:
                     continue
                 if not is_hallucination(text):
                     out.append((group[0]["s"], group[-1]["e"], text, group))
@@ -383,6 +414,7 @@ class Lookahead:
             return
         clip, clip_start = audio[a:b], win_start + a / SR
         target = self.language or "en"
+        target_p = 0.0
         if strict:
             if 10 * np.log10(float(np.mean(clip.astype(np.float64) ** 2)) + 1e-12) < SILENT_DBFS:
                 return
@@ -391,17 +423,18 @@ class Lookahead:
             if top != target and probs[top] > OTHER_LANG_MAX_P:
                 log.info("lookahead: clip %.1f–%.1f s sounds %s (%.2f), skipped", c_start, c_end, top, probs[top])
                 return  # a song or speech in another language
+            target_p = probs.get(target, 0.0)
         clip_segments, _ = self.engine.transcribe_clip(clip, language=self.language)
         extra = [
             c
-            for c in self._lines_from(clip_segments, clip_start, strict=strict)
+            for c in self._lines_from(clip_segments, clip_start, strict=strict, en_p=target_p)
             if not self._overlaps_any(c, candidates) and c[1] > start + 0.1
         ]
         if clip_segments:
-            raw = [f"{s.text.strip()} (ns {s.no_speech_prob:.2f}, lp {s.avg_logprob:.2f})" for s in clip_segments]
+            raw = [f"{s.text.strip()} ({word_p(s):.2f})" for s in clip_segments]
             log.info(
-                "lookahead: second pass%s %.1f–%.1f s heard %r, kept %r",
-                " (strict)" if strict else "", c_start, c_end, raw, [c[2] for c in extra],
+                "lookahead: second pass%s %.1f–%.1f s (%s %.2f) heard %r, kept %r",
+                " (strict)" if strict else "", c_start, c_end, target, target_p, raw, [c[2] for c in extra],
             )
         candidates.extend(extra)
 
