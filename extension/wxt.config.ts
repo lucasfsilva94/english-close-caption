@@ -5,7 +5,8 @@ export default defineConfig({
   manifest: {
     name: 'English CC',
     description: 'Legendas em inglês ao vivo para animes dublados, geradas pelo Whisper no seu PC.',
-    permissions: ['tabCapture', 'offscreen', 'storage', 'activeTab'],
+    // webRequest: spot the player's HLS playlist (read-only, nothing is blocked).
+    permissions: ['tabCapture', 'offscreen', 'storage', 'activeTab', 'webRequest'],
     // The video player usually lives in a third-party iframe, so the caption
     // overlay must be able to run in any frame.
     host_permissions: ['<all_urls>'],

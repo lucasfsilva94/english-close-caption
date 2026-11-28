@@ -9,6 +9,12 @@ client -> server
   text   {"type": "episode", "episode": "..."}           tab moved to another episode
   text   {"type": "line-timed", "id": "l7", "vs": 812.4, "ve": 814.9}
   text   {"type": "get-transcript"}
+  text   {"type": "stream", "url": "https://…/master.m3u8", "headers": {"Referer": …}}   HLS seen in the tab
+  text   {"type": "playhead", "t": 812.4, "playing": true, "rate": 1.0}
+  text   {"type": "lookahead-status"}
+  text   {"type": "lookup", "word", "sentence"}                 translate one word in context
+  text   {"type": "save-word", "word", "word_pt", "sentence", "sentence_pt", "episode", "vs"}
+  text   {"type": "vocab-list", "limit": 50}
   text   {"type": "usage"}
   text   {"type": "stop"}
 
@@ -20,7 +26,13 @@ server -> client
   {"type": "final", "id": "l7", "start", "end", "now", "text", "words": [{"w","s","e"}]}
   {"type": "translation", "id": "l7" | "c42", "pt": "..."}
   {"type": "transcript", "episode", "lines": [{"id": "c42", "vs", "ve", "en", "pt", "words"}]}
+  {"type": "lines", "episode", "lines": [...]}                    new lookahead lines (same shape)
+  {"type": "lookahead", "state": "idle|starting|running|done|error|not-english", "message",
+   "duration", "done", "covered": [[s, e], ...]}
   {"type": "language", "lang": "ja"}
+  {"type": "lookup-result", "word", "sentence", "pt": "..." | null}
+  {"type": "saved-word", "id", "word", "count"}
+  {"type": "vocab", "count", "items": [{id, word, word_pt, sentence, sentence_pt, episode, vs, created}]}
   {"type": "usage", "count", "limit"} | {"type": "usage", "count": null}
   {"type": "error", "message": "..."}
 
@@ -46,7 +58,7 @@ from .translator import Translator
 
 log = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 # Only browser extensions may connect; this keeps random web pages from
 # streaming audio into (or reading captions from) the local app.
 ALLOWED_ORIGINS = [re.compile(r"chrome-extension://[a-p]{32}")]
@@ -131,6 +143,32 @@ class CaptionServer:
                     except (KeyError, TypeError, ValueError):
                         continue
                     await loop.run_in_executor(None, session.line_timed, str(msg.get("id")), vs, ve)
+                elif kind == "stream" and session is not None:
+                    url = str(msg.get("url") or "")
+                    headers = msg.get("headers") if isinstance(msg.get("headers"), dict) else {}
+                    if url.startswith(("http://", "https://")):
+                        await loop.run_in_executor(None, session.start_lookahead, url, headers)
+                elif kind == "playhead" and session is not None:
+                    try:
+                        session.set_playhead(float(msg["t"]), bool(msg.get("playing")), float(msg.get("rate") or 1))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                elif kind == "lookahead-status" and session is not None:
+                    await send(session.lookahead_status())
+                elif kind == "lookup":
+                    word = str(msg.get("word") or "").strip()[:64]
+                    sentence = str(msg.get("sentence") or "")[:500]
+                    pt = await loop.run_in_executor(None, self.translator.translate_word, word, sentence) if word else None
+                    await send({"type": "lookup-result", "word": word, "sentence": sentence, "pt": pt})
+                elif kind == "save-word":
+                    item = {k: msg.get(k) for k in ("word", "word_pt", "sentence", "sentence_pt", "episode", "vs")}
+                    if item["word"] and item["sentence"]:
+                        row_id = await loop.run_in_executor(None, self.store.save_word, item)
+                        count, _ = await loop.run_in_executor(None, self.store.list_words, 0)
+                        await send({"type": "saved-word", "id": row_id, "word": item["word"], "count": count})
+                elif kind == "vocab-list":
+                    count, items = await loop.run_in_executor(None, self.store.list_words, int(msg.get("limit") or 50))
+                    await send({"type": "vocab", "count": count, "items": items})
                 elif kind == "usage":
                     usage = await loop.run_in_executor(None, self.translator.usage)
                     await send({"type": "usage", **(usage or {"count": None, "limit": None})})

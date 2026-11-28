@@ -142,6 +142,28 @@ class Translator:
         self.store.put_translation(text, target, out)
         return out
 
+    def translate_word(self, word: str, sentence: str) -> str | None:
+        """A single word, translated in the sense it has in this sentence."""
+        target = self._target()
+        cache_key = f"{word}␟{sentence}"
+        cached = self.store.get_translation(cache_key, target)
+        if cached is not None:
+            return cached
+        self._refresh_key_state()
+        if self.state == "missing-key":
+            return None
+        try:
+            data = self._request(
+                "/v2/translate",
+                {"text": [word], "source_lang": "EN", "target_lang": target, "context": sentence},
+            )
+        except DeepLError as exc:
+            self._set("error", str(exc))
+            return None
+        out = data["translations"][0]["text"]
+        self.store.put_translation(cache_key, target, out)
+        return out
+
     def translate(self, text: str, context: str, done: Callable[[str], None]) -> Future:
         def job() -> None:
             result = self.translate_now(text, context)

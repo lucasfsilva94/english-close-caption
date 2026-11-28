@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 HOST = "127.0.0.1"
-PORT = 8765
+PORT = int(os.environ.get("ECC_PORT", "8765"))  # the extension expects 8765
 
 SAMPLE_RATE = 16000
 

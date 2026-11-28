@@ -1,27 +1,33 @@
 # English CC
 
-Legendas em inglês **ao vivo** para animes dublados no navegador (Brave/Chrome), geradas pelo
-Whisper rodando na sua GPU. Feito para treinar listening: você ouve e lê as mesmas palavras.
+Legendas em inglês para animes dublados no navegador (Brave/Chrome), geradas pelo Whisper
+rodando na sua GPU. Feito para treinar listening: você ouve e lê as mesmas palavras.
+
+Dois modos trabalham juntos:
+
+- **Sem atraso (antecipado):** a extensão percebe a playlist HLS (`.m3u8`) que o player carrega e
+  passa o endereço (com os cabeçalhos que o player usou) para o app local, que baixa só o áudio e
+  transcreve **à frente** do vídeo (~40× mais rápido que o tempo real). A legenda já está pronta
+  quando a fala acontece, com o horário de cada palavra.
+- **Ao vivo (reserva):** se o stream não for encontrado ou falhar, o áudio da aba é capturado e
+  transcrito na hora (1–2 s de atraso).
 
 ```
-aba do anime ──áudio──▶ extensão (offscreen) ──PCM 16 kHz──▶ app local (Whisper na GPU)
-      ▲                                                            │
-      └──────────── legenda por cima do vídeo ◀── WebSocket ───────┘
+player (iframe) ──.m3u8 + cabeçalhos──▶ extensão ──▶ app local: baixa o áudio, Whisper à frente ─┐
+aba do anime ────────áudio da aba─────▶ extensão ──▶ app local: Whisper ao vivo (reserva) ───────┤
+      ▲                                                                                          │
+      └──────────────── legenda no horário do vídeo ◀── WebSocket 127.0.0.1:8765 ◀──────────────┘
 ```
 
-- `companion/`: app local em Python (`faster-whisper` + WebSocket em `127.0.0.1:8765` + ícone na bandeja).
+- `companion/`: app local em Python (`faster-whisper`, WebSocket, SQLite, ícone na bandeja).
 - `extension/`: extensão Manifest V3 (TypeScript + WXT).
 
-## Status: Etapa 2
+## Status
 
-- [x] App local com Whisper `large-v3-turbo` na GPU (CUDA, float16)
-- [x] Captura do áudio da aba e legenda em inglês por cima do vídeo (inclusive em tela cheia)
-- [x] Texto provisório enquanto a pessoa fala, frase final depois da pausa
-- [x] Detecção de idioma (avisa se o áudio não for inglês)
-- [x] Etapa 2: português via DeepL (passe o mouse na legenda ou aperte **T**) + cache por episódio
-  (ao rever um episódio, a legenda salva aparece sincronizada, sem atraso)
-- [ ] Etapa 3: karaokê, atalhos (R, T, A, [ ], C), pausa automática, vocabulário
-- [ ] Etapa 4: transcrição antecipada pelo stream (legenda sem atraso)
+- [x] Etapa 1: Whisper `large-v3-turbo` na GPU, captura da aba, legenda por cima do vídeo (também em tela cheia)
+- [x] Etapa 2: português via DeepL (mouse na legenda ou **T**) + legendas salvas por episódio
+- [x] Etapa 3: karaokê, atalhos, pausa automática, velocidade, clique na palavra + vocabulário
+- [x] Etapa 4: transcrição antecipada pelo stream HLS (legenda sem atraso)
 - [ ] Etapa 5: exportação para o Anki, modo tradução (áudio em japonês)
 
 ## Instalação
@@ -74,8 +80,21 @@ Depois de mudar o código: `npm run build` e clique em ↻ na extensão.
    (ponto amarelo = carregando, verde = pronto).
 2. Abra o episódio **Dub** no anisuge.tv e dê play.
 3. Clique no ícone da extensão → **Ligar legenda nesta aba**.
-4. Para ver o português: passe o mouse na legenda, ou aperte **T** para deixar sempre visível
-   (também dá para marcar no popup).
+4. No popup, a linha **Sem atraso** mostra quanto do episódio já foi transcrito à frente.
+   Se aparecer "stream não encontrado", recarregue a página com a legenda ligada e dê play.
+
+### Atalhos (com a legenda ligada)
+
+| Tecla | Ação |
+|---|---|
+| **R** | repetir a frase atual (volta ao começo dela) |
+| **[** / **]** | mais devagar / mais rápido (0.5× a 1×) |
+| **T** | português sempre visível (sem isso, só passando o mouse na legenda) |
+| **A** | pausa automática no fim de cada frase; **Espaço** continua |
+| **C** | esconder / mostrar a legenda |
+| clique numa palavra | pausa, mostra a tradução da palavra naquela frase e permite **salvar** no vocabulário |
+
+As últimas palavras salvas aparecem no popup.
 
 Para ver os logs ao vivo, use `companion\start-console.bat`. Os logs também ficam em
 `%APPDATA%\EnglishCC\logs\companion.log` (menu da bandeja → *Abrir pasta de logs*).
@@ -89,3 +108,5 @@ Para ver os logs ao vivo, use `companion\start-console.bat`. Os logs também fic
 | Ícone da bandeja não aparece | Rode `start-console.bat` e veja o erro no console. |
 | Legenda não aparece, mas o status diz "ligada" | O player pode ter sido recriado; pause/play ou recarregue a página. |
 | "Português indisponível" | Veja a linha DeepL no popup: sem chave, chave inválida ou cota esgotada. |
+| "Sem atraso: stream não encontrado" | Recarregue a página com a legenda ligada e dê play (o player precisa pedir a playlist de novo). |
+| "Sem atraso: falhou" | Passe o mouse na linha para ver o motivo; o modo ao vivo continua funcionando. Detalhes no log. |

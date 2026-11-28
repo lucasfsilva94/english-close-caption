@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass
 
+from .lookahead import Lookahead
 from .store import Store
 from .transcriber import Emit, Engine, StreamSession
 from .translator import Translator
@@ -50,13 +52,71 @@ class CaptionSession:
         self.store = store
         self._emit = emit
         self._lock = threading.Lock()
+        self.engine = engine
         self.episode = episode
         self._live: dict[str, LiveLine] = {}
         self._recent: list[str] = []  # last English lines, for DeepL context
-        self.stream = StreamSession(engine, self._on_stream_event, language=language)
+        self.lookahead: Lookahead | None = None
+        self._tried_streams: set[str] = set()
+        # Last playhead report from the overlay.
+        self._head = 0.0
+        self._head_at = time.monotonic()
+        self._head_playing = False
+        self._head_rate = 1.0
+        self.stream = StreamSession(engine, self._on_stream_event, language=language, gate=self._live_needed)
 
     def close(self) -> None:
         self.stream.close()
+        self._stop_lookahead()
+
+    # ---- playhead + lookahead ------------------------------------------------
+    def set_playhead(self, t: float, playing: bool, rate: float) -> None:
+        self._head, self._head_at, self._head_playing, self._head_rate = t, time.monotonic(), playing, rate or 1.0
+
+    def playhead(self) -> float:
+        if not self._head_playing:
+            return self._head
+        return self._head + (time.monotonic() - self._head_at) * self._head_rate
+
+    def _live_needed(self) -> bool:
+        look = self.lookahead
+        if look is None or look.failed:
+            return True
+        t = self.playhead()
+        return not look.covers(max(0.0, t - 8.0), t + 1.0)
+
+    def start_lookahead(self, url: str, headers: dict[str, str]) -> None:
+        if not self.episode or url in self._tried_streams:
+            return
+        if self.lookahead is not None and not self.lookahead.failed:
+            return  # already reading a stream for this episode
+        self._tried_streams.add(url)
+        self._stop_lookahead()
+        log.info("lookahead stream: %s", url[:120])
+        self.lookahead = Lookahead(
+            self.engine,
+            self.store,
+            self.episode,
+            url,
+            headers,
+            on_lines=self._on_lookahead_lines,
+            on_status=self._emit,
+            playhead=self.playhead,
+        )
+
+    def _stop_lookahead(self) -> None:
+        if self.lookahead is not None:
+            self.lookahead.stop()
+            self.lookahead = None
+
+    def lookahead_status(self) -> dict:
+        if self.lookahead is None:
+            return {"type": "lookahead", "state": "idle", "message": None, "duration": 0, "done": 0, "covered": []}
+        return self.lookahead.status()
+
+    def _on_lookahead_lines(self, lines: list[dict]) -> None:
+        self._emit({"type": "lines", "episode": self.episode, "lines": lines})
+        threading.Thread(target=self._fill_translations, args=(lines,), daemon=True).start()
 
     # ---- live lines ------------------------------------------------------
     def _on_stream_event(self, msg: dict) -> None:
@@ -109,6 +169,10 @@ class CaptionSession:
             if changed:
                 self._live.clear()
                 self._recent.clear()
+                self._tried_streams.clear()
+        if changed:
+            self._stop_lookahead()
+            self._emit(self.lookahead_status())
         log.info("episode: %s", episode)
         self.send_transcript()
 

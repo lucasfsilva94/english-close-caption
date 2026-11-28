@@ -34,6 +34,31 @@ export interface TimedLine {
   words: Word[];
 }
 
+export interface LookaheadInfo {
+  state: 'idle' | 'starting' | 'running' | 'done' | 'error' | 'not-english';
+  message: string | null;
+  duration: number;
+  done: number;
+  covered: [number, number][];
+}
+
+export interface VocabItem {
+  id: number;
+  word: string;
+  word_pt: string | null;
+  sentence: string;
+  sentence_pt: string | null;
+  episode: string | null;
+  vs: number | null;
+  created: number;
+}
+
+/** An HLS playlist the player requested, with the headers it used. */
+export interface StreamCandidate {
+  url: string;
+  headers: Record<string, string>;
+}
+
 export type CompanionEvent =
   | ({ type: 'hello'; version: number; translator: TranslatorInfo } & EngineInfo)
   | ({ type: 'status' } & EngineInfo)
@@ -42,7 +67,12 @@ export type CompanionEvent =
   | { type: 'final'; id: string; start: number; end: number; now: number; text: string; words: Word[] }
   | { type: 'translation'; id: string; pt: string }
   | { type: 'transcript'; episode: string | null; lines: TimedLine[] }
+  | { type: 'lines'; episode: string | null; lines: TimedLine[] }
+  | ({ type: 'lookahead' } & LookaheadInfo)
   | { type: 'language'; lang: string }
+  | { type: 'lookup-result'; word: string; sentence: string; pt: string | null }
+  | { type: 'saved-word'; id: number; word: string; count: number }
+  | { type: 'vocab'; count: number; items: VocabItem[] }
   | { type: 'usage'; count: number | null; limit: number | null }
   | { type: 'error'; message: string }
   | { type: 'pong' };
@@ -51,7 +81,22 @@ export type CompanionEvent =
 export type CompanionRequest =
   | { type: 'line-timed'; id: string; vs: number; ve: number }
   | { type: 'get-transcript' }
-  | { type: 'episode'; episode: string | null };
+  | { type: 'episode'; episode: string | null }
+  | ({ type: 'stream' } & StreamCandidate)
+  | { type: 'playhead'; t: number; playing: boolean; rate: number }
+  | { type: 'lookup'; word: string; sentence: string }
+  | {
+      type: 'save-word';
+      word: string;
+      word_pt: string | null;
+      sentence: string;
+      sentence_pt: string | null;
+      episode: string | null;
+      vs: number | null;
+    };
+
+/** Keyboard actions; any frame can catch the key, the video's frame acts. */
+export type HotkeyAction = 'repeat' | 'toggle-auto' | 'slower' | 'faster' | 'toggle-hidden' | 'play-pause';
 
 // ---- extension-internal ------------------------------------------------
 export type ConnectionState = 'off' | 'connecting' | 'open' | 'closed';
@@ -63,6 +108,9 @@ export interface CaptionState {
   connection: ConnectionState;
   engine: EngineInfo | null;
   translator: TranslatorInfo | null;
+  lookahead: LookaheadInfo | null;
+  /** How many HLS playlists were seen in the tab. */
+  streams: number;
   language: string | null;
   error: string | null;
 }
@@ -70,12 +118,14 @@ export interface CaptionState {
 /** Events the overlay (content script) receives. */
 export type OverlayEvent =
   | { type: 'state'; state: CaptionState }
-  | { type: 'caption'; event: CompanionEvent };
+  | { type: 'caption'; event: CompanionEvent }
+  | { type: 'hotkey'; action: HotkeyAction };
 
 /** Content script -> background. */
 export type OverlayRequest =
   | { type: 'overlay-hello' }
-  | { type: 'to-companion'; payload: CompanionRequest };
+  | { type: 'to-companion'; payload: CompanionRequest }
+  | { type: 'hotkey'; action: HotkeyAction };
 
 export type PopupRequest =
   | { type: 'get-state' }
@@ -96,10 +146,27 @@ export type OffscreenReport =
 /** Settings shared through chrome.storage.local. */
 export const SETTINGS_KEY = 'settings';
 export interface Settings {
-  /** Portuguese line always visible (otherwise only on hover / while T is toggled). */
+  /** Portuguese line always visible (otherwise only on hover). Key T. */
   showPt: boolean;
+  /** Pause at the end of every line; Space continues. Key A. */
+  autoPause: boolean;
+  /** Captions hidden (status messages still show). Key C. */
+  hidden: boolean;
+  /** Highlight each word as it is spoken. */
+  karaoke: boolean;
 }
-export const DEFAULT_SETTINGS: Settings = { showPt: false };
+export const DEFAULT_SETTINGS: Settings = { showPt: false, autoPause: false, hidden: false, karaoke: true };
+
+export async function loadSettings(): Promise<Settings> {
+  const data = await chrome.storage.local.get(SETTINGS_KEY);
+  return { ...DEFAULT_SETTINGS, ...(data[SETTINGS_KEY] as Partial<Settings> | undefined) };
+}
+
+export async function saveSettings(patch: Partial<Settings>): Promise<Settings> {
+  const next = { ...(await loadSettings()), ...patch };
+  await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+  return next;
+}
 
 /** Episode identity: host + path of the page in the tab (query/hash dropped). */
 export function episodeKey(url: string | undefined): string | null {

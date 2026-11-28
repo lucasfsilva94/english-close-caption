@@ -5,6 +5,8 @@
 import {
   episodeKey,
   type CaptionState,
+  type CompanionRequest,
+  type StreamCandidate,
   type OffscreenCommand,
   type OffscreenReport,
   type OverlayEvent,
@@ -15,22 +17,87 @@ import {
 const OFFSCREEN_PATH = '/offscreen.html';
 const STATE_KEY = 'captionState';
 
+const STREAMS_KEY = 'streamsByTab';
+const MAX_STREAMS = 6;
+const FORWARD_HEADERS = new Set(['referer', 'origin', 'user-agent', 'cookie', 'accept-language']);
+
 const initialState = (): CaptionState => ({
   tabId: null,
   episode: null,
   connection: 'off',
   engine: null,
   translator: null,
+  lookahead: null,
+  streams: 0,
   language: null,
   error: null,
 });
 
+const isPlaylistUrl = (url: string) => /\.m3u8(\?|#|$)/i.test(url);
+
 export default defineBackground(() => {
   let state: CaptionState = initialState();
+  let streamsByTab: Record<string, StreamCandidate[]> = {};
   // The worker can be suspended at any time; keep state in session storage.
-  const loaded = chrome.storage.session.get(STATE_KEY).then((data) => {
+  const loaded = chrome.storage.session.get([STATE_KEY, STREAMS_KEY]).then((data) => {
     if (data[STATE_KEY]) state = { ...initialState(), ...(data[STATE_KEY] as CaptionState) };
+    if (data[STREAMS_KEY]) streamsByTab = data[STREAMS_KEY] as Record<string, StreamCandidate[]>;
   });
+
+  // ---- HLS detection ---------------------------------------------------------
+  // The player (often in a third-party iframe) fetches an .m3u8 playlist. We
+  // remember it with the headers it was sent with (Referer, Cookie…), so the
+  // companion can read the audio ahead of the player the same way.
+  const tabEpisode = new Map<number, string | null>();
+  const pendingHeaders = new Map<string, { url: string; tabId: number; headers: Record<string, string> }>();
+
+  chrome.webRequest.onSendHeaders.addListener(
+    (details) => {
+      if (details.tabId < 0) return;
+      const headers: Record<string, string> = {};
+      for (const h of details.requestHeaders ?? []) {
+        if (h.value && FORWARD_HEADERS.has(h.name.toLowerCase())) headers[h.name] = h.value;
+      }
+      pendingHeaders.set(details.requestId, { url: details.url, tabId: details.tabId, headers });
+      if (pendingHeaders.size > 300) pendingHeaders.delete(pendingHeaders.keys().next().value!);
+    },
+    { urls: ['<all_urls>'], types: ['xmlhttprequest', 'media', 'other'] },
+    ['requestHeaders', 'extraHeaders'],
+  );
+
+  chrome.webRequest.onHeadersReceived.addListener(
+    (details): undefined => {
+      const sent = pendingHeaders.get(details.requestId);
+      pendingHeaders.delete(details.requestId);
+      if (!sent || details.statusCode >= 400) return;
+      const type = details.responseHeaders?.find((h) => h.name.toLowerCase() === 'content-type')?.value ?? '';
+      if (!isPlaylistUrl(details.url) && !/mpegurl/i.test(type)) return;
+      void loaded.then(() => addStream(sent.tabId, { url: details.url, headers: sent.headers }));
+    },
+    { urls: ['<all_urls>'], types: ['xmlhttprequest', 'media', 'other'] },
+    ['responseHeaders'],
+  );
+
+  function addStream(tabId: number, candidate: StreamCandidate): void {
+    const list = streamsByTab[tabId] ?? [];
+    if (list.some((c) => c.url === candidate.url) || list.length >= MAX_STREAMS) return;
+    list.push(candidate);
+    streamsByTab[tabId] = list;
+    chrome.storage.session.set({ [STREAMS_KEY]: streamsByTab }).catch(() => {});
+    if (tabId === state.tabId) {
+      setState({ streams: list.length });
+      if (state.connection === 'open') sendToCompanion({ type: 'stream', ...candidate });
+    }
+  }
+
+  function clearStreams(tabId: number): void {
+    delete streamsByTab[tabId];
+    chrome.storage.session.set({ [STREAMS_KEY]: streamsByTab }).catch(() => {});
+  }
+
+  function sendToCompanion(payload: CompanionRequest): void {
+    void toOffscreen({ target: 'offscreen', type: 'send', payload });
+  }
 
   function setState(patch: Partial<CaptionState>): void {
     state = { ...state, ...patch };
@@ -74,7 +141,7 @@ export default defineBackground(() => {
     if (state.tabId !== null && state.tabId !== tabId) await stop();
     const tab = await chrome.tabs.get(tabId);
     const episode = episodeKey(tab.url);
-    setState({ ...initialState(), tabId, episode, connection: 'connecting' });
+    setState({ ...initialState(), tabId, episode, connection: 'connecting', streams: (streamsByTab[tabId] ?? []).length });
     await ensureOffscreen();
     const res = await toOffscreen({ target: 'offscreen', type: 'start', streamId, language: 'auto', episode });
     if (!res?.ok) setState({ connection: 'off', error: res?.error ?? 'Falha ao iniciar a captura.' });
@@ -95,6 +162,10 @@ export default defineBackground(() => {
     switch (msg.type) {
       case 'connection':
         setState({ connection: msg.state, ...(msg.state === 'open' ? { error: null } : {}) });
+        if (msg.state === 'open' && state.tabId !== null) {
+          // Playlists the player loaded before captions were switched on.
+          for (const candidate of streamsByTab[state.tabId] ?? []) sendToCompanion({ type: 'stream', ...candidate });
+        }
         break;
       case 'companion': {
         const ev = msg.event;
@@ -107,6 +178,9 @@ export default defineBackground(() => {
           setState({ engine: { state: ev.state, model: ev.model, device: ev.device, warning: ev.warning } });
         } else if (ev.type === 'translator') {
           setState({ translator: { state: ev.state, message: ev.message, target: ev.target } });
+        } else if (ev.type === 'lookahead') {
+          const { type: _type, ...info } = ev;
+          setState({ lookahead: info });
         } else if (ev.type === 'language') {
           setState({ language: ev.lang });
         } else if (ev.type === 'error') {
@@ -143,6 +217,10 @@ export default defineBackground(() => {
             // A frame (re)loaded inside the captioned tab: tell it the state.
             sendResponse(fromCaptionedTab ? state : null);
             break;
+          case 'hotkey':
+            if (fromCaptionedTab) toTab(state.tabId!, { type: 'hotkey', action: msg.action });
+            sendResponse({ ok: fromCaptionedTab });
+            break;
           case 'to-companion':
             if (fromCaptionedTab) await toOffscreen({ target: 'offscreen', type: 'send', payload: msg.payload });
             sendResponse({ ok: fromCaptionedTab });
@@ -163,16 +241,23 @@ export default defineBackground(() => {
   chrome.tabs.onUpdated.addListener((tabId, info) => {
     if (!info.url) return;
     void loaded.then(() => {
-      if (tabId !== state.tabId) return;
       const episode = episodeKey(info.url);
+      // Playlists belong to the episode that loaded them (the new page's
+      // player requests its own after this event). Query/hash changes on the
+      // same episode keep them.
+      const previous = tabEpisode.get(tabId);
+      tabEpisode.set(tabId, episode);
+      if (previous !== undefined && previous !== episode) clearStreams(tabId);
+      if (tabId !== state.tabId) return;
       if (episode === state.episode) return;
-      setState({ episode });
-      void toOffscreen({ target: 'offscreen', type: 'send', payload: { type: 'episode', episode } });
+      setState({ episode, streams: 0, lookahead: null });
+      sendToCompanion({ type: 'episode', episode });
     });
   });
 
   chrome.tabs.onRemoved.addListener((tabId) => {
     void loaded.then(() => {
+      clearStreams(tabId);
       if (tabId === state.tabId) void stop();
     });
   });

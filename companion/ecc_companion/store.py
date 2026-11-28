@@ -21,6 +21,26 @@ CREATE TABLE IF NOT EXISTS lines (
 );
 CREATE INDEX IF NOT EXISTS lines_episode ON lines (episode, vs);
 
+-- Video time ranges already transcribed ahead of time (silences included).
+CREATE TABLE IF NOT EXISTS coverage (
+    episode  TEXT NOT NULL,
+    s        REAL NOT NULL,
+    e        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS coverage_episode ON coverage (episode);
+
+-- Words saved by clicking them in a caption.
+CREATE TABLE IF NOT EXISTS vocab (
+    id           INTEGER PRIMARY KEY,
+    word         TEXT NOT NULL,
+    word_pt      TEXT,
+    sentence     TEXT NOT NULL,
+    sentence_pt  TEXT,
+    episode      TEXT,
+    vs           REAL,
+    created      REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS translations (
     src     TEXT NOT NULL,
     target  TEXT NOT NULL,
@@ -72,6 +92,53 @@ class Store:
     def set_pt(self, row_id: int, pt: str) -> None:
         with self._lock, self._db:
             self._db.execute("UPDATE lines SET pt = ? WHERE id = ?", (pt, row_id))
+
+    # ---- lookahead coverage ----------------------------------------------
+    def load_coverage(self, episode: str) -> list[tuple[float, float]]:
+        with self._lock:
+            rows = self._db.execute("SELECT s, e FROM coverage WHERE episode = ? ORDER BY s", (episode,)).fetchall()
+        return [(row["s"], row["e"]) for row in rows]
+
+    def save_coverage(self, episode: str, ranges: list[tuple[float, float]]) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM coverage WHERE episode = ?", (episode,))
+            self._db.executemany(
+                "INSERT INTO coverage (episode, s, e) VALUES (?, ?, ?)", [(episode, s, e) for s, e in ranges]
+            )
+
+    # ---- vocabulary ------------------------------------------------------
+    def save_word(self, item: dict) -> int:
+        with self._lock, self._db:
+            # Same word from the same sentence only once.
+            existing = self._db.execute(
+                "SELECT id FROM vocab WHERE lower(word) = lower(?) AND sentence = ?", (item["word"], item["sentence"])
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
+            cur = self._db.execute(
+                "INSERT INTO vocab (word, word_pt, sentence, sentence_pt, episode, vs, created)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    item["word"],
+                    item.get("word_pt"),
+                    item["sentence"],
+                    item.get("sentence_pt"),
+                    item.get("episode"),
+                    item.get("vs"),
+                    time.time(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_words(self, limit: int = 50) -> tuple[int, list[dict]]:
+        with self._lock:
+            count = self._db.execute("SELECT COUNT(*) AS n FROM vocab").fetchone()["n"]
+            rows = self._db.execute(
+                "SELECT id, word, word_pt, sentence, sentence_pt, episode, vs, created FROM vocab"
+                " ORDER BY created DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return int(count), [dict(row) for row in rows]
 
     # ---- translations ----------------------------------------------------
     def get_translation(self, src: str, target: str) -> str | None:

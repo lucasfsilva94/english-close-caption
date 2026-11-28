@@ -21,15 +21,49 @@
         <span id="tab" class="pill">desligada</span>
       </div>
       <div class="row">
+        <span class="label">Sem atraso</span>
+        <span id="lookahead" class="pill">—</span>
+      </div>
+      <div class="row">
         <span class="label">Português (DeepL)</span>
         <span id="deepl" class="pill">—</span>
       </div>
     </section>
 
-    <label class="check">
-      <input id="showPt" type="checkbox" />
-      <span>Mostrar português sempre <kbd>T</kbd></span>
-    </label>
+    <div class="checks">
+      <label class="check">
+        <input id="showPt" type="checkbox" />
+        <span>Mostrar português sempre <kbd>T</kbd></span>
+      </label>
+      <label class="check">
+        <input id="autoPause" type="checkbox" />
+        <span>Pausar no fim de cada frase <kbd>A</kbd></span>
+      </label>
+      <label class="check">
+        <input id="karaoke" type="checkbox" />
+        <span>Destacar a palavra falada (karaokê)</span>
+      </label>
+    </div>
+
+    <details class="keys">
+      <summary>Atalhos</summary>
+      <dl>
+        <dt><kbd>R</kbd></dt><dd>repetir a frase</dd>
+        <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>mais devagar / mais rápido</dd>
+        <dt><kbd>T</kbd></dt><dd>português sempre visível</dd>
+        <dt><kbd>A</kbd></dt><dd>pausa automática (<kbd>Espaço</kbd> continua)</dd>
+        <dt><kbd>C</kbd></dt><dd>esconder / mostrar legenda</dd>
+        <dt>clique</dt><dd>numa palavra: tradução e salvar</dd>
+      </dl>
+    </details>
+
+    <section class="vocab">
+      <div class="vocab-head">
+        <span class="label">Vocabulário</span>
+        <span id="vocabCount" class="muted">—</span>
+      </div>
+      <ul id="vocabList"></ul>
+    </section>
 
     <p id="message" class="message" hidden></p>
 

@@ -110,12 +110,76 @@ h1 {
   color: var(--bad);
 }
 
+.checks {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+
 .check {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 12px;
   cursor: pointer;
+}
+
+.keys {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.keys summary {
+  cursor: pointer;
+}
+
+.keys dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 10px;
+  margin: 8px 0 0;
+}
+
+.keys dt {
+  text-align: right;
+}
+
+.keys dd {
+  margin: 0;
+  color: var(--fg);
+}
+
+.vocab {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.vocab-head {
+  display: flex;
+  justify-content: space-between;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.vocab ul {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vocab li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 0;
+}
+
+.vocab li .pt {
+  color: var(--muted);
+  text-align: right;
 }
 
 .check input {

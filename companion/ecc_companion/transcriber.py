@@ -149,13 +149,44 @@ class Engine:
             )
             return list(segments), info
 
+    def transcribe_window(self, audio: np.ndarray, *, language: str | None, prompt: str | None = None):
+        """Long audio (lookahead): built-in VAD, word timestamps."""
+        from faster_whisper.vad import VadOptions
+
+        with self._gpu_lock:
+            segments, info = self._model.transcribe(
+                audio,
+                language=language,
+                task="transcribe",
+                beam_size=5,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                initial_prompt=prompt,
+                word_timestamps=True,
+                vad_filter=True,
+                vad_parameters=VadOptions(min_silence_duration_ms=500, speech_pad_ms=200),
+            )
+            return list(segments), info
+
+
+def is_hallucination(text: str) -> bool:
+    return _is_hallucination(text)
+
 
 class StreamSession:
-    def __init__(self, engine: Engine, emit: Emit, language: str = "auto") -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        emit: Emit,
+        language: str = "auto",
+        gate: Callable[[], bool] | None = None,
+    ) -> None:
         from faster_whisper.vad import VadOptions
 
         self.engine = engine
         self.emit = emit
+        # Returns False while live transcription isn't needed (lookahead covers it).
+        self.gate = gate
         self.vad_options = VadOptions(
             threshold=0.5,
             min_speech_duration_ms=200,
@@ -241,9 +272,10 @@ class StreamSession:
         last_end = speech[-1]["end"]
         silence_after = (len(buf) - last_end) / SR
 
-        if self.language not in (None, "en"):
-            # Non-English audio: translation mode arrives in a later stage.
-            # Keep consuming audio without spending the GPU.
+        if self.language not in (None, "en") or (self.gate is not None and not self.gate()):
+            # Non-English audio (translation mode comes later) or the lookahead
+            # already has this part: keep consuming audio without the GPU.
+            self._clear_partial()
             self._trim(last_end if silence_after >= END_SILENCE_S else start)
             return
 

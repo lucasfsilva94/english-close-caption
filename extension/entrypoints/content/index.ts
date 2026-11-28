@@ -2,11 +2,19 @@
  * Runs in every frame. Only a frame that contains a real video player draws
  * the overlay (on anisuge the player sits in a third-party iframe), but every
  * frame listens for the hotkeys, since focus can be in any of them.
+ *
+ * Keys (ignored while typing, and only while captions are on):
+ *   T  Portuguese always visible      A  auto-pause at the end of each line
+ *   R  repeat the current line        C  hide/show captions
+ *   [  slower    ]  faster            Space  play/pause (only with auto-pause on)
  */
 import {
   DEFAULT_SETTINGS,
   SETTINGS_KEY,
+  loadSettings,
+  saveSettings,
   type CaptionState,
+  type HotkeyAction,
   type OverlayEvent,
   type OverlayRequest,
   type Settings,
@@ -28,6 +36,9 @@ export default defineContentScript({
     const active = () => state?.tabId != null;
 
     const request = (msg: OverlayRequest) => chrome.runtime.sendMessage(msg).catch(() => {});
+    const toCompanion = (payload: Extract<OverlayRequest, { type: 'to-companion' }>['payload']) => {
+      if (state?.connection === 'open') request({ type: 'to-companion', payload });
+    };
 
     /** The biggest visible video in this frame, if it looks like the player. */
     function findVideo(): HTMLVideoElement | null {
@@ -53,16 +64,17 @@ export default defineContentScript({
       }
       if (!overlay) {
         overlay = new CaptionOverlay({
-          onLineTimed: (id, vs, ve) => request({ type: 'to-companion', payload: { type: 'line-timed', id, vs, ve } }),
+          onLineTimed: (id, vs, ve) => toCompanion({ type: 'line-timed', id, vs, ve }),
+          onPlayhead: (t, playing, rate) => toCompanion({ type: 'playhead', t, playing, rate }),
+          lookup: (word, sentence) => toCompanion({ type: 'lookup', word, sentence }),
+          saveWord: (item) => toCompanion({ type: 'save-word', ...item, episode: state?.episode ?? null }),
         });
-        overlay.setShowPt(settings.showPt);
+        overlay.setSettings(settings);
       }
       if (state) overlay.setEpisode(state.episode);
       const isNew = overlay.attach(video);
       // A player that appears mid-session missed the transcript sent at start.
-      if (isNew && state?.connection === 'open') {
-        request({ type: 'to-companion', payload: { type: 'get-transcript' } });
-      }
+      if (isNew) toCompanion({ type: 'get-transcript' });
       return overlay;
     }
 
@@ -79,17 +91,18 @@ export default defineContentScript({
     chrome.runtime.onMessage.addListener((msg: OverlayEvent) => {
       if (msg.type === 'state') applyState(msg.state);
       else if (msg.type === 'caption' && active()) ensureOverlay()?.handle(msg.event);
+      else if (msg.type === 'hotkey' && active()) overlay?.hotkey(msg.action);
     });
 
     // ---- settings + hotkeys ---------------------------------------------------
-    chrome.storage.local.get(SETTINGS_KEY).then((data) => {
-      settings = { ...DEFAULT_SETTINGS, ...(data[SETTINGS_KEY] as Partial<Settings> | undefined) };
-      overlay?.setShowPt(settings.showPt);
+    void loadSettings().then((s) => {
+      settings = s;
+      overlay?.setSettings(s);
     });
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local' || !changes[SETTINGS_KEY]) return;
       settings = { ...DEFAULT_SETTINGS, ...(changes[SETTINGS_KEY].newValue as Partial<Settings>) };
-      overlay?.setShowPt(settings.showPt);
+      overlay?.setSettings(settings);
     });
 
     const isTyping = (target: EventTarget | null): boolean => {
@@ -98,14 +111,35 @@ export default defineContentScript({
       return el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
     };
 
+    const toggles: Record<string, keyof Pick<Settings, 'showPt' | 'autoPause' | 'hidden'>> = {
+      t: 'showPt',
+      a: 'autoPause',
+      c: 'hidden',
+    };
+    const actions: Record<string, HotkeyAction> = { r: 'repeat', '[': 'slower', ']': 'faster' };
+
     window.addEventListener(
       'keydown',
       (e) => {
-        if (!active() || e.repeat || e.ctrlKey || e.altKey || e.metaKey || isTyping(e.target)) return;
-        if (e.key === 't' || e.key === 'T') {
+        if (!active() || e.ctrlKey || e.altKey || e.metaKey || isTyping(e.target)) return;
+        const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+        let handled = true;
+        if (key in toggles) {
+          if (!e.repeat) {
+            const name = toggles[key]!;
+            void saveSettings({ [name]: !settings[name] });
+          }
+        } else if (key in actions) {
+          if (!e.repeat) void request({ type: 'hotkey', action: actions[key]! });
+        } else if (key === ' ' && settings.autoPause) {
+          // With auto-pause on we own Space, wherever the focus is.
+          if (!e.repeat) void request({ type: 'hotkey', action: 'play-pause' });
+        } else {
+          handled = false;
+        }
+        if (handled) {
+          e.preventDefault();
           e.stopPropagation();
-          const next: Settings = { ...settings, showPt: !settings.showPt };
-          void chrome.storage.local.set({ [SETTINGS_KEY]: next });
         }
       },
       true,
