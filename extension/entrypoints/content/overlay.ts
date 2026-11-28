@@ -1,8 +1,15 @@
 /**
  * Caption overlay drawn over a <video>. Lives in a shadow root so the site's
  * CSS can't touch it, and follows the video into fullscreen.
+ *
+ * Every caption is placed on the video timeline (seconds of video time):
+ *  - cached lines come with their video times from the companion;
+ *  - live lines arrive in stream time and are mapped using video.currentTime
+ *    (then reported back so the companion can cache them).
+ * Rendering just asks "which lines cover video.currentTime?", so pausing
+ * freezes the caption and seeking back replays it.
  */
-import type { CaptionState, CompanionEvent } from '@/utils/protocol';
+import type { CaptionState, CompanionEvent, TimedLine } from '@/utils/protocol';
 
 const STYLE = `
 :host { all: initial; }
@@ -51,6 +58,7 @@ const STYLE = `
   text-align: center;
 }
 .line {
+  pointer-events: auto;
   padding: 0.12em 0.45em;
   border-radius: 6px;
   background: rgba(0, 0, 0, 0.72);
@@ -61,12 +69,36 @@ const STYLE = `
 }
 .line.previous { color: rgba(255, 255, 255, 0.6); font-size: 0.78em; }
 .line.partial { color: rgba(255, 255, 255, 0.78); font-style: italic; }
+.line.pt { color: #fde68a; font-size: 0.8em; }
 `;
 
 type Tone = 'ok' | 'warn' | 'bad';
 
+interface Line extends TimedLine {
+  /** Video time window in which the line is on screen. */
+  showFrom: number;
+  showUntil: number;
+  source: 'cache' | 'live';
+  /** False when we couldn't trust the mapping (video paused/seeked meanwhile). */
+  timed: boolean;
+}
+
+/** Audio buffering between the speakers and the companion's stream clock. */
+const LAG_S = 0.2;
+const HOLD_S = 1.0;
 const MIN_SHOW_S = 2.5;
 const MAX_SHOW_S = 6;
+const PARTIAL_TTL_MS = 4000;
+
+const overlaps = (a: { vs: number; ve: number }, b: { vs: number; ve: number }): boolean =>
+  Math.min(a.ve, b.ve) - Math.max(a.vs, b.vs) > 0.5 * Math.max(0.1, Math.min(a.ve - a.vs, b.ve - b.vs));
+
+const readingTime = (text: string): number => Math.min(MAX_SHOW_S, Math.max(MIN_SHOW_S, text.length * 0.06));
+
+export interface OverlayHooks {
+  /** A live line got a trustworthy video time: let the companion cache it. */
+  onLineTimed(id: string, vs: number, ve: number): void;
+}
 
 export class CaptionOverlay {
   private host: HTMLElement;
@@ -75,14 +107,19 @@ export class CaptionOverlay {
   private captionsEl: HTMLDivElement;
   private video: HTMLVideoElement | null = null;
   private raf = 0;
-
-  private previous = '';
-  private current = '';
-  private partial = '';
-  private hideTimer: ReturnType<typeof setTimeout> | undefined;
   private statusTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastStatus = '';
 
-  constructor() {
+  private lines = new Map<string, Line>();
+  private pendingPt = new Map<string, string>();
+  private partial: { text: string; at: number } | null = null;
+  private episode: string | null = null;
+  private playingSince: number | null = null;
+  private showPt = false;
+  private hovering = false;
+  private signature = '';
+
+  constructor(private hooks: OverlayHooks) {
     this.host = document.createElement('english-cc-overlay');
     const shadow = this.host.attachShadow({ mode: 'closed' });
     // Constructed stylesheets aren't blocked by a strict page CSP (inline <style> can be).
@@ -97,16 +134,25 @@ export class CaptionOverlay {
     this.captionsEl = document.createElement('div');
     this.captionsEl.className = 'captions';
     this.captionsEl.hidden = true;
+    this.captionsEl.addEventListener('mouseenter', () => this.setHover(true));
+    this.captionsEl.addEventListener('mouseleave', () => this.setHover(false));
     this.root.append(this.statusEl, this.captionsEl);
     shadow.append(this.root);
 
     document.addEventListener('fullscreenchange', () => this.reparent());
   }
 
-  attach(video: HTMLVideoElement): void {
-    this.video = video;
+  // ---- placement ----------------------------------------------------------
+  /** Returns true when this is a different video than before. */
+  attach(video: HTMLVideoElement): boolean {
+    const changed = video !== this.video;
+    if (changed) {
+      this.video = video;
+      this.watchPlayback(video);
+    }
     this.reparent();
-    if (!this.raf) this.raf = requestAnimationFrame(this.follow);
+    if (!this.raf) this.raf = requestAnimationFrame(this.tick);
+    return changed;
   }
 
   detach(): void {
@@ -119,12 +165,25 @@ export class CaptionOverlay {
   /** In fullscreen only the fullscreen element is painted, so live inside it. */
   private reparent(): void {
     const fs = document.fullscreenElement;
-    const parent = fs && fs !== this.video && fs.contains(this.video) ? fs : document.body ?? document.documentElement;
+    const parent = fs && fs !== this.video && fs.contains(this.video) ? fs : (document.body ?? document.documentElement);
     if (this.host.parentNode !== parent) parent.append(this.host);
   }
 
-  private follow = (): void => {
-    this.raf = requestAnimationFrame(this.follow);
+  private watchPlayback(video: HTMLVideoElement): void {
+    this.playingSince = video.paused ? null : performance.now();
+    const restart = () => (this.playingSince = video.paused ? null : performance.now());
+    for (const type of ['playing', 'seeked', 'ratechange']) video.addEventListener(type, restart);
+    for (const type of ['pause', 'waiting']) video.addEventListener(type, () => (this.playingSince = null));
+    video.addEventListener('seeking', () => {
+      this.playingSince = null;
+      this.partial = null;
+      // Lines placed without a trustworthy time would show up in the wrong spot.
+      for (const [id, line] of this.lines) if (!line.timed) this.lines.delete(id);
+    });
+  }
+
+  private tick = (): void => {
+    this.raf = requestAnimationFrame(this.tick);
     const video = this.video;
     if (!video || !video.isConnected) return;
     const r = video.getBoundingClientRect();
@@ -133,20 +192,38 @@ export class CaptionOverlay {
     s.top = `${r.top}px`;
     s.width = `${r.width}px`;
     s.height = `${r.height}px`;
-    const size = Math.min(44, Math.max(16, r.height * 0.045));
-    this.captionsEl.style.fontSize = `${size}px`;
+    this.captionsEl.style.fontSize = `${Math.min(44, Math.max(16, r.height * 0.045))}px`;
+    this.render(video.currentTime);
   };
 
-  // ---- status -----------------------------------------------------------
+  // ---- settings -------------------------------------------------------------
+  setShowPt(show: boolean): void {
+    this.showPt = show;
+    this.signature = '';
+  }
+
+  private setHover(hover: boolean): void {
+    this.hovering = hover;
+    this.signature = '';
+  }
+
+  setEpisode(episode: string | null): void {
+    if (episode === this.episode) return;
+    this.episode = episode;
+    this.lines.clear();
+    this.pendingPt.clear();
+    this.partial = null;
+    this.signature = '';
+  }
+
+  // ---- status ---------------------------------------------------------------
   showState(state: CaptionState): void {
-    clearTimeout(this.statusTimer);
     let text: string | null = null;
     let tone: Tone = 'warn';
     let sticky = true;
 
     if (state.tabId === null) {
-      this.clearCaptions();
-      text = null;
+      this.setEpisode(null);
     } else if (state.connection === 'closed') {
       text = 'App local desligado — abra o English CC (start.bat)';
       tone = 'bad';
@@ -160,63 +237,132 @@ export class CaptionOverlay {
     } else if (state.error) {
       text = state.error;
       tone = 'bad';
+    } else if (state.translator && state.translator.state !== 'ok' && state.translator.state !== 'unknown') {
+      text = `Português indisponível: ${state.translator.message ?? state.translator.state}`;
+      sticky = false;
     } else if (state.connection === 'open') {
       text = 'Legendas ligadas';
       tone = 'ok';
       sticky = false;
     }
 
+    // Don't flash the same transient message on every state update.
+    if (!sticky && text === this.lastStatus) return;
+    this.lastStatus = text ?? '';
+    clearTimeout(this.statusTimer);
     this.statusEl.hidden = !text;
     if (!text) return;
     this.statusEl.className = `status ${tone}`;
     this.statusEl.replaceChildren(Object.assign(document.createElement('span'), { className: 'dot' }), text);
-    if (!sticky) this.statusTimer = setTimeout(() => (this.statusEl.hidden = true), 2500);
+    if (!sticky) this.statusTimer = setTimeout(() => (this.statusEl.hidden = true), 4000);
   }
 
-  // ---- captions ----------------------------------------------------------
+  // ---- caption events -------------------------------------------------------
   handle(event: CompanionEvent): void {
-    if (event.type === 'partial') {
-      this.partial = event.text;
-    } else if (event.type === 'final') {
-      if (this.current) this.previous = this.current;
-      this.current = event.text;
-      this.partial = '';
-      clearTimeout(this.hideTimer);
-      const seconds = Math.min(MAX_SHOW_S, Math.max(MIN_SHOW_S, event.text.length * 0.06));
-      this.hideTimer = setTimeout(() => {
-        this.previous = '';
-        this.current = '';
-        this.render();
-      }, seconds * 1000);
-    } else {
-      return;
+    switch (event.type) {
+      case 'transcript':
+        this.loadTranscript(event.episode, event.lines);
+        break;
+      case 'partial':
+        this.partial = event.text ? { text: event.text, at: performance.now() } : null;
+        break;
+      case 'final':
+        this.addLive(event);
+        break;
+      case 'translation': {
+        const line = this.lines.get(event.id);
+        if (line) line.pt = event.pt;
+        else this.pendingPt.set(event.id, event.pt);
+        break;
+      }
+      default:
+        return;
     }
-    this.render();
+    this.signature = '';
   }
 
-  private clearCaptions(): void {
-    clearTimeout(this.hideTimer);
-    this.previous = this.current = this.partial = '';
-    this.render();
+  private loadTranscript(episode: string | null, cached: TimedLine[]): void {
+    if (episode !== this.episode) this.setEpisode(episode);
+    for (const [id, line] of this.lines) if (line.source === 'cache') this.lines.delete(id);
+    for (const c of cached) {
+      // Drop live lines this session already showed for the same speech.
+      for (const [id, line] of this.lines) if (line.timed && overlaps(line, c)) this.lines.delete(id);
+      this.lines.set(c.id, {
+        ...c,
+        showFrom: c.vs,
+        showUntil: c.ve + HOLD_S,
+        source: 'cache',
+        timed: true,
+      });
+    }
   }
 
-  private render(): void {
-    const lines: HTMLDivElement[] = [];
+  private addLive(event: Extract<CompanionEvent, { type: 'final' }>): void {
+    this.partial = null;
+    const video = this.video;
+    if (!video) return;
+    const t = video.currentTime;
+    const rate = video.playbackRate || 1;
+    const vs = t - (event.now - event.start + LAG_S) * rate;
+    const ve = t - (event.now - event.end + LAG_S) * rate;
+    const needed = (event.now - event.start + LAG_S + 0.3) * 1000;
+    const timed =
+      !video.paused && this.playingSince !== null && performance.now() - this.playingSince >= needed && vs >= 0;
+
+    if (timed) {
+      for (const line of this.lines.values()) {
+        if (line.timed && overlaps(line, { vs, ve })) return; // already on screen from cache
+      }
+    }
+
+    const show = readingTime(event.text) * rate;
+    this.lines.set(event.id, {
+      id: event.id,
+      vs: timed ? vs : t,
+      ve: timed ? ve : t,
+      en: event.text,
+      pt: this.pendingPt.get(event.id) ?? null,
+      words: event.words,
+      showFrom: timed ? vs : t,
+      showUntil: timed ? Math.max(ve + HOLD_S, t + show) : t + show,
+      source: 'live',
+      timed,
+    });
+    this.pendingPt.delete(event.id);
+    if (timed) this.hooks.onLineTimed(event.id, vs, ve);
+  }
+
+  // ---- rendering --------------------------------------------------------------
+  private render(t: number): void {
+    const visible = [...this.lines.values()]
+      .filter((l) => l.showFrom <= t && t < l.showUntil)
+      .sort((a, b) => a.vs - b.vs)
+      .slice(-2);
+    const partial =
+      this.partial && performance.now() - this.partial.at < PARTIAL_TTL_MS && !this.video?.paused ? this.partial.text : '';
+    const ptOn = this.showPt || this.hovering;
+
+    const signature = JSON.stringify([visible.map((l) => [l.id, l.pt]), partial, ptOn]);
+    if (signature === this.signature) return;
+    this.signature = signature;
+
+    const els: HTMLDivElement[] = [];
     const add = (text: string, cls: string) => {
       const el = document.createElement('div');
       el.className = `line ${cls}`;
       el.textContent = text;
-      lines.push(el);
+      els.push(el);
     };
-    if (this.partial) {
+    const newest = visible[visible.length - 1];
+    if (partial) {
       // Someone is talking: last full line above, live text below.
-      if (this.current) add(this.current, 'previous');
-      add(this.partial, 'partial');
+      if (newest) add(newest.en, 'previous');
+      add(partial, 'partial');
     } else {
-      if (this.previous && this.current) add(this.previous, 'previous');
-      if (this.current) add(this.current, 'final');
+      for (const line of visible) add(line.en, line === newest ? 'final' : 'previous');
+      if (newest?.pt && ptOn) add(newest.pt, 'pt');
     }
-    this.captionsEl.replaceChildren(...lines);
-    this.captionsEl.hidden = lines.length === 0;
+    this.captionsEl.replaceChildren(...els);
+    this.captionsEl.hidden = els.length === 0;
   }
 }

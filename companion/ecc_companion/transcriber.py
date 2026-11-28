@@ -170,6 +170,7 @@ class StreamSession:
         self._buf = np.zeros(0, dtype=np.float32)
         self._buf_t0 = 0.0  # stream time of _buf[0]
         self._new = 0
+        self._total = 0  # samples received since the session started
         self._wake = threading.Event()
         self._closed = False
 
@@ -187,6 +188,7 @@ class StreamSession:
         with self._lock:
             self._buf = np.concatenate([self._buf, audio])
             self._new += len(audio)
+            self._total += len(audio)
             overflow = len(self._buf) - int(MAX_BUFFER_S * SR)
             if overflow > 0:
                 self._buf = self._buf[overflow:]
@@ -197,6 +199,10 @@ class StreamSession:
     def close(self) -> None:
         self._closed = True
         self._wake.set()
+
+    def _now(self) -> float:
+        """Stream time of the newest audio received (lets the overlay map to video time)."""
+        return round(self._total / SR, 2)
 
     # -- worker --------------------------------------------------------
     def _run(self) -> None:
@@ -260,12 +266,12 @@ class StreamSession:
         if not text or _is_hallucination(text):
             return
         self._partial_shown = True
-        self.emit({"type": "partial", "id": self._next_id, "start": round(start_t, 2), "text": text})
+        self.emit({"type": "partial", "id": f"l{self._next_id}", "start": round(start_t, 2), "now": self._now(), "text": text})
 
     def _clear_partial(self) -> None:
         if self._partial_shown:
             self._partial_shown = False
-            self.emit({"type": "partial", "id": self._next_id, "text": ""})
+            self.emit({"type": "partial", "id": f"l{self._next_id}", "text": ""})
 
     def _finalise(self, audio: np.ndarray, start_t: float, *, keep_last: bool) -> int:
         """Transcribe and emit finals. Returns how many samples were consumed."""
@@ -298,11 +304,12 @@ class StreamSession:
             self.emit(
                 {
                     "type": "final",
-                    "id": self._next_id,
+                    "id": f"l{self._next_id}",
                     "start": round(start_t + seg.start, 2),
                     "end": round(start_t + seg.end, 2),
                     "text": text,
                     "words": words,
+                    "now": self._now(),
                 }
             )
             self._next_id += 1

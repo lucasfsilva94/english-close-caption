@@ -55,10 +55,16 @@ def main() -> int:
         log.info("CUDA DLL dir: %s", path)
 
     from .server import CaptionServer
+    from .store import Store
     from .transcriber import Engine
+    from .translator import Translator
 
+    config.ensure_user_config()
+    store = Store(config.db_path())
     engine = Engine()
-    server = CaptionServer(engine)
+    translator = Translator(store)
+    log.info("translator: %s", translator.info()["state"])
+    server = CaptionServer(engine, translator, store)
     loop = asyncio.new_event_loop()
     stop = asyncio.Event()
 

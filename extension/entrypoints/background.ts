@@ -2,12 +2,14 @@
  * Background service worker: coordinates the popup, the offscreen capture
  * document and the caption overlay in the captioned tab.
  */
-import type {
-  CaptionState,
-  OffscreenCommand,
-  OffscreenReport,
-  OverlayEvent,
-  PopupRequest,
+import {
+  episodeKey,
+  type CaptionState,
+  type OffscreenCommand,
+  type OffscreenReport,
+  type OverlayEvent,
+  type OverlayRequest,
+  type PopupRequest,
 } from '@/utils/protocol';
 
 const OFFSCREEN_PATH = '/offscreen.html';
@@ -15,8 +17,10 @@ const STATE_KEY = 'captionState';
 
 const initialState = (): CaptionState => ({
   tabId: null,
+  episode: null,
   connection: 'off',
   engine: null,
+  translator: null,
   language: null,
   error: null,
 });
@@ -25,7 +29,7 @@ export default defineBackground(() => {
   let state: CaptionState = initialState();
   // The worker can be suspended at any time; keep state in session storage.
   const loaded = chrome.storage.session.get(STATE_KEY).then((data) => {
-    if (data[STATE_KEY]) state = data[STATE_KEY] as CaptionState;
+    if (data[STATE_KEY]) state = { ...initialState(), ...(data[STATE_KEY] as CaptionState) };
   });
 
   function setState(patch: Partial<CaptionState>): void {
@@ -68,9 +72,11 @@ export default defineBackground(() => {
 
   async function start(tabId: number, streamId: string): Promise<CaptionState> {
     if (state.tabId !== null && state.tabId !== tabId) await stop();
-    setState({ ...initialState(), tabId, connection: 'connecting' });
+    const tab = await chrome.tabs.get(tabId);
+    const episode = episodeKey(tab.url);
+    setState({ ...initialState(), tabId, episode, connection: 'connecting' });
     await ensureOffscreen();
-    const res = await toOffscreen({ target: 'offscreen', type: 'start', streamId, language: 'auto' });
+    const res = await toOffscreen({ target: 'offscreen', type: 'start', streamId, language: 'auto', episode });
     if (!res?.ok) setState({ connection: 'off', error: res?.error ?? 'Falha ao iniciar a captura.' });
     return state;
   }
@@ -92,8 +98,15 @@ export default defineBackground(() => {
         break;
       case 'companion': {
         const ev = msg.event;
-        if (ev.type === 'hello' || ev.type === 'status') {
+        if (ev.type === 'hello') {
+          setState({
+            engine: { state: ev.state, model: ev.model, device: ev.device, warning: ev.warning },
+            translator: ev.translator,
+          });
+        } else if (ev.type === 'status') {
           setState({ engine: { state: ev.state, model: ev.model, device: ev.device, warning: ev.warning } });
+        } else if (ev.type === 'translator') {
+          setState({ translator: { state: ev.state, message: ev.message, target: ev.target } });
         } else if (ev.type === 'language') {
           setState({ language: ev.lang });
         } else if (ev.type === 'error') {
@@ -112,31 +125,50 @@ export default defineBackground(() => {
     }
   }
 
-  chrome.runtime.onMessage.addListener((msg: PopupRequest | OffscreenReport | { type: 'overlay-hello' }, sender, sendResponse) => {
-    if ('source' in msg && msg.source === 'offscreen') {
-      void loaded.then(() => onOffscreen(msg));
-      return;
-    }
-    if ('target' in msg) return; // command meant for the offscreen document
-
-    void loaded.then(async () => {
-      switch (msg.type) {
-        case 'get-state':
-          sendResponse(state);
-          break;
-        case 'overlay-hello':
-          // A frame (re)loaded inside the captioned tab: tell it the state.
-          sendResponse(sender.tab?.id === state.tabId ? state : null);
-          break;
-        case 'start':
-          sendResponse(await start(msg.tabId, msg.streamId));
-          break;
-        case 'stop':
-          sendResponse(await stop());
-          break;
+  chrome.runtime.onMessage.addListener(
+    (msg: PopupRequest | OverlayRequest | OffscreenReport, sender, sendResponse) => {
+      if ('source' in msg && msg.source === 'offscreen') {
+        void loaded.then(() => onOffscreen(msg));
+        return;
       }
+      if ('target' in msg) return; // command meant for the offscreen document
+
+      void loaded.then(async () => {
+        const fromCaptionedTab = sender.tab?.id != null && sender.tab.id === state.tabId;
+        switch (msg.type) {
+          case 'get-state':
+            sendResponse(state);
+            break;
+          case 'overlay-hello':
+            // A frame (re)loaded inside the captioned tab: tell it the state.
+            sendResponse(fromCaptionedTab ? state : null);
+            break;
+          case 'to-companion':
+            if (fromCaptionedTab) await toOffscreen({ target: 'offscreen', type: 'send', payload: msg.payload });
+            sendResponse({ ok: fromCaptionedTab });
+            break;
+          case 'start':
+            sendResponse(await start(msg.tabId, msg.streamId));
+            break;
+          case 'stop':
+            sendResponse(await stop());
+            break;
+        }
+      });
+      return true;
+    },
+  );
+
+  // Next episode in the same tab: switch the cache to it.
+  chrome.tabs.onUpdated.addListener((tabId, info) => {
+    if (!info.url) return;
+    void loaded.then(() => {
+      if (tabId !== state.tabId) return;
+      const episode = episodeKey(info.url);
+      if (episode === state.episode) return;
+      setState({ episode });
+      void toOffscreen({ target: 'offscreen', type: 'send', payload: { type: 'episode', episode } });
     });
-    return true;
   });
 
   chrome.tabs.onRemoved.addListener((tabId) => {

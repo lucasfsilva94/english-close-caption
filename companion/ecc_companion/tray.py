@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from typing import Callable
 
 import pystray
@@ -47,6 +48,7 @@ class Tray:
             self._title(),
             menu=pystray.Menu(
                 pystray.MenuItem(lambda _item: f"English CC — {self._status_text()}", None, enabled=False),
+                pystray.MenuItem("Configurar (chave do DeepL)…", self._open_config),
                 pystray.MenuItem("Abrir pasta de logs", self._open_logs),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Sair", self._quit),
@@ -66,6 +68,15 @@ class Tray:
         self.icon.icon = _icon_image(state)
         self.icon.title = self._title()
         self.icon.update_menu()
+
+    def _open_config(self, _icon=None, _item=None) -> None:
+        path = config.ensure_user_config()
+        try:
+            # Opens with the user's editor for .json files ("edit" verb).
+            os.startfile(str(path), "edit")  # noqa: S606 - our own config file
+        except OSError:
+            notepad = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "notepad.exe")
+            subprocess.Popen([notepad, str(path)])  # noqa: S603 - our own config file
 
     def _open_logs(self, _icon=None, _item=None) -> None:
         os.startfile(config.log_dir())  # noqa: S606 - opens Explorer on our own folder

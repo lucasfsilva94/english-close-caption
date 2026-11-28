@@ -20,13 +20,25 @@
         <span class="label">Esta aba</span>
         <span id="tab" class="pill">desligada</span>
       </div>
+      <div class="row">
+        <span class="label">Português (DeepL)</span>
+        <span id="deepl" class="pill">—</span>
+      </div>
     </section>
+
+    <label class="check">
+      <input id="showPt" type="checkbox" />
+      <span>Mostrar português sempre <kbd>T</kbd></span>
+    </label>
 
     <p id="message" class="message" hidden></p>
 
     <button id="toggle" type="button">Ligar legenda nesta aba</button>
 
-    <p class="hint">Ligue com o episódio aberto. A legenda aparece por cima do vídeo, também em tela cheia.</p>
+    <p class="hint">
+      Ligue com o episódio aberto. Passe o mouse na legenda (ou aperte <kbd>T</kbd>) para ver o português.
+      Episódios já assistidos carregam a legenda salva, sem atraso.
+    </p>
 
     <script type="module" src="./main.ts"></script>
   </body>

@@ -18,6 +18,7 @@ let ctx: AudioContext | null = null;
 let worklet: AudioWorkletNode | null = null;
 let ws: WebSocket | null = null;
 let language = 'auto';
+let episode: string | null = null;
 let running = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -35,7 +36,14 @@ function setConnection(state: ConnectionState): void {
 
 chrome.runtime.onMessage.addListener((msg: OffscreenCommand, _sender, sendResponse) => {
   if (msg?.target !== 'offscreen') return;
+  if (msg.type === 'send') {
+    if (msg.payload.type === 'episode') episode = msg.payload.episode;
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg.payload));
+    sendResponse({ ok: true });
+    return;
+  }
   if (msg.type === 'start') {
+    episode = msg.episode;
     start(msg.streamId, msg.language).then(
       () => sendResponse({ ok: true }),
       (err: unknown) => {
@@ -97,7 +105,7 @@ function connect(): void {
 
   socket.onopen = () => {
     setConnection('open');
-    socket.send(JSON.stringify({ type: 'start', language, sampleRate: 16000 }));
+    socket.send(JSON.stringify({ type: 'start', language, episode, sampleRate: 16000 }));
   };
   socket.onmessage = (e: MessageEvent) => {
     if (typeof e.data !== 'string') return;

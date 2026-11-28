@@ -110,6 +110,28 @@ h1 {
   color: var(--bad);
 }
 
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  cursor: pointer;
+}
+
+.check input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+kbd {
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  font: 11px/1.5 'Segoe UI', system-ui, sans-serif;
+  color: var(--muted);
+}
+
 .message {
   margin: 10px 0 0;
   padding: 8px 10px;

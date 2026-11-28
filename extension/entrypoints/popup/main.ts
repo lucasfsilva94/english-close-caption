@@ -1,12 +1,26 @@
-import { COMPANION_URL, type CaptionState, type CompanionEvent, type PopupRequest } from '@/utils/protocol';
+import {
+  COMPANION_URL,
+  DEFAULT_SETTINGS,
+  SETTINGS_KEY,
+  type CaptionState,
+  type CompanionEvent,
+  type PopupRequest,
+  type Settings,
+  type TranslatorInfo,
+} from '@/utils/protocol';
 
 const companionEl = document.getElementById('companion')!;
 const tabEl = document.getElementById('tab')!;
+const deeplEl = document.getElementById('deepl')!;
 const messageEl = document.getElementById('message')!;
 const toggle = document.getElementById('toggle') as HTMLButtonElement;
+const showPtBox = document.getElementById('showPt') as HTMLInputElement;
 
 let activeTab: chrome.tabs.Tab | undefined;
 let state: CaptionState | null = null;
+let settings: Settings = DEFAULT_SETTINGS;
+
+const numberFmt = new Intl.NumberFormat('pt-BR');
 
 function pill(el: HTMLElement, text: string, tone: 'ok' | 'warn' | 'bad' | '' = ''): void {
   el.textContent = text;
@@ -22,23 +36,45 @@ function send<T>(request: PopupRequest): Promise<T> {
   return chrome.runtime.sendMessage(request);
 }
 
-/** Opens a short-lived connection just to read the companion's status. */
+function renderTranslator(info: TranslatorInfo | null | undefined): void {
+  if (!info) return;
+  if (info.state === 'missing-key') pill(deeplEl, 'sem chave', 'warn');
+  else if (info.state === 'error') pill(deeplEl, info.message ?? 'erro', 'bad');
+  else pill(deeplEl, 'ok', 'ok');
+}
+
+/** Opens a short-lived connection to read the companion's status and DeepL usage. */
 function probeCompanion(): void {
   const socket = new WebSocket(COMPANION_URL);
-  const timer = setTimeout(() => socket.close(), 1500);
+  const timer = setTimeout(() => socket.close(), 4000);
   socket.onmessage = (e) => {
     const ev = JSON.parse(e.data as string) as CompanionEvent;
     if (ev.type === 'hello') {
       if (ev.state === 'ready') pill(companionEl, `pronto · ${ev.device.toUpperCase()}`, 'ok');
       else if (ev.state === 'loading') pill(companionEl, 'carregando modelo…', 'warn');
       else pill(companionEl, 'erro', 'bad');
+      renderTranslator(ev.translator);
+      if (ev.translator.state === 'missing-key') {
+        clearTimeout(timer);
+        socket.close();
+      } else {
+        socket.send(JSON.stringify({ type: 'usage' }));
+      }
+    } else if (ev.type === 'translator') {
+      renderTranslator(ev);
+    } else if (ev.type === 'usage') {
+      if (ev.count != null && ev.limit) {
+        const pct = Math.round((ev.count / ev.limit) * 100);
+        pill(deeplEl, `${numberFmt.format(ev.count)} / ${numberFmt.format(ev.limit)} (${pct}%)`, pct >= 90 ? 'warn' : 'ok');
+      }
+      clearTimeout(timer);
+      socket.close();
     }
-    clearTimeout(timer);
-    socket.close();
   };
   socket.onerror = () => {
     clearTimeout(timer);
     pill(companionEl, 'desligado', 'bad');
+    pill(deeplEl, '—');
     showMessage('Abra o app local (companion\\start.bat) para gerar as legendas.');
   };
 }
@@ -55,6 +91,7 @@ function render(): void {
     if (state!.language && state!.language !== 'en') {
       showMessage('O áudio parece não estar em inglês. Escolha a versão Dub do episódio.');
     }
+    renderTranslator(state!.translator);
   } else if (elsewhere) {
     pill(tabEl, 'ligada em outra aba', 'warn');
   } else {
@@ -64,6 +101,7 @@ function render(): void {
 
   toggle.textContent = here ? 'Desligar legenda' : 'Ligar legenda nesta aba';
   toggle.classList.toggle('stop', here);
+  showPtBox.checked = settings.showPt;
 }
 
 async function onToggle(): Promise<void> {
@@ -93,10 +131,17 @@ async function onToggle(): Promise<void> {
 
 async function init(): Promise<void> {
   [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const stored = await chrome.storage.local.get(SETTINGS_KEY);
+  settings = { ...DEFAULT_SETTINGS, ...(stored[SETTINGS_KEY] as Partial<Settings> | undefined) };
   state = await send<CaptionState>({ type: 'get-state' });
   render();
   probeCompanion();
+
   toggle.addEventListener('click', () => void onToggle());
+  showPtBox.addEventListener('change', () => {
+    settings = { ...settings, showPt: showPtBox.checked };
+    void chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+  });
   chrome.storage.session.onChanged.addListener((changes) => {
     if (changes.captionState) {
       state = changes.captionState.newValue as CaptionState;

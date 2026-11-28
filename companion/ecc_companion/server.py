@@ -1,19 +1,31 @@
-"""WebSocket server the extension's offscreen document connects to.
+"""WebSocket server the extension connects to.
 
-Protocol (one connection = one captioned tab):
+Protocol (one connection = one captioned tab; the popup also opens short
+connections just to read the status):
 
 client -> server
-  text   {"type": "start", "language": "auto" | "en", "sampleRate": 16000}
+  text   {"type": "start", "language": "auto" | "en", "episode": "host/path" | null}
   binary Int16 little-endian mono PCM at 16 kHz
+  text   {"type": "episode", "episode": "..."}           tab moved to another episode
+  text   {"type": "line-timed", "id": "l7", "vs": 812.4, "ve": 814.9}
+  text   {"type": "get-transcript"}
+  text   {"type": "usage"}
   text   {"type": "stop"}
 
 server -> client
-  {"type": "hello", "version": 1, "state": "loading" | "ready", "model": ..., "device": ...}
-  {"type": "status", "state": "ready", ...}
-  {"type": "partial", "id": n, "start": t, "text": "..."}       (text "" clears it)
-  {"type": "final", "id": n, "start": t, "end": t, "text": "...", "words": [{"w","s","e"}]}
+  {"type": "hello", "version": 2, "state", "model", "device", "warning", "translator": {...}}
+  {"type": "status", "state", "model", "device", "warning"}
+  {"type": "translator", "state": "ok" | "missing-key" | "error", "message", "target"}
+  {"type": "partial", "id": "l7", "start", "now", "text"}         (text "" clears it)
+  {"type": "final", "id": "l7", "start", "end", "now", "text", "words": [{"w","s","e"}]}
+  {"type": "translation", "id": "l7" | "c42", "pt": "..."}
+  {"type": "transcript", "episode", "lines": [{"id": "c42", "vs", "ve", "en", "pt", "words"}]}
   {"type": "language", "lang": "ja"}
+  {"type": "usage", "count", "limit"} | {"type": "usage", "count": null}
   {"type": "error", "message": "..."}
+
+Stream times ("start", "end", "now") are seconds since "start"; "vs"/"ve" are
+video time.
 """
 
 from __future__ import annotations
@@ -27,19 +39,24 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from . import config
-from .transcriber import Engine, StreamSession
+from .session import CaptionSession
+from .store import Store
+from .transcriber import Engine
+from .translator import Translator
 
 log = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 # Only browser extensions may connect; this keeps random web pages from
 # streaming audio into (or reading captions from) the local app.
 ALLOWED_ORIGINS = [re.compile(r"chrome-extension://[a-p]{32}")]
 
 
 class CaptionServer:
-    def __init__(self, engine: Engine) -> None:
+    def __init__(self, engine: Engine, translator: Translator, store: Store) -> None:
         self.engine = engine
+        self.translator = translator
+        self.store = store
         self.clients = 0
 
     def _engine_info(self) -> dict:
@@ -52,13 +69,13 @@ class CaptionServer:
 
     async def handler(self, ws: ServerConnection) -> None:
         loop = asyncio.get_running_loop()
-        session: StreamSession | None = None
+        session: CaptionSession | None = None
         self.clients += 1
         log.info("client connected (%d)", self.clients)
 
         async def send(message: dict) -> None:
             try:
-                await ws.send(json.dumps(message))
+                await ws.send(json.dumps(message, ensure_ascii=False))
             except ConnectionClosed:
                 pass
 
@@ -69,13 +86,21 @@ class CaptionServer:
             emit({"type": "status", **self._engine_info()})
 
         self.engine.on_state(on_state)
-        await send({"type": "hello", "version": PROTOCOL_VERSION, **self._engine_info()})
+        unsubscribe_translator = self.translator.on_change(lambda info: emit({"type": "translator", **info}))
+        await send(
+            {
+                "type": "hello",
+                "version": PROTOCOL_VERSION,
+                **self._engine_info(),
+                "translator": self.translator.info(),
+            }
+        )
 
         try:
             async for message in ws:
                 if isinstance(message, bytes):
                     if session is not None:
-                        session.feed(message)
+                        session.stream.feed(message)
                     continue
                 try:
                     msg = json.loads(message)
@@ -86,8 +111,29 @@ class CaptionServer:
                 if kind == "start":
                     if session is not None:
                         session.close()
-                    session = StreamSession(self.engine, emit, language=msg.get("language", "auto"))
-                    log.info("session started (language=%s)", msg.get("language", "auto"))
+                    session = CaptionSession(
+                        self.engine,
+                        self.translator,
+                        self.store,
+                        emit,
+                        language=msg.get("language", "auto"),
+                        episode=msg.get("episode") or None,
+                    )
+                    log.info("session started (language=%s, episode=%s)", msg.get("language"), msg.get("episode"))
+                    await loop.run_in_executor(None, session.send_transcript)
+                elif kind == "episode" and session is not None:
+                    await loop.run_in_executor(None, session.set_episode, msg.get("episode") or None)
+                elif kind == "get-transcript" and session is not None:
+                    await loop.run_in_executor(None, session.send_transcript)
+                elif kind == "line-timed" and session is not None:
+                    try:
+                        vs, ve = float(msg["vs"]), float(msg["ve"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    await loop.run_in_executor(None, session.line_timed, str(msg.get("id")), vs, ve)
+                elif kind == "usage":
+                    usage = await loop.run_in_executor(None, self.translator.usage)
+                    await send({"type": "usage", **(usage or {"count": None, "limit": None})})
                 elif kind == "stop":
                     if session is not None:
                         session.close()
@@ -100,6 +146,7 @@ class CaptionServer:
         finally:
             if session is not None:
                 session.close()
+            unsubscribe_translator()
             try:
                 self.engine._listeners.remove(on_state)
             except ValueError:
