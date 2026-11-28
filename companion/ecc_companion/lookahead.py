@@ -278,7 +278,7 @@ class Lookahead:
                 # Unfinished at the window's tail: redo it next time.
                 commit_until = min(commit_until, vs)
                 break
-            row_id = self.store.insert_line(self.episode, vs, ve, text, None, words)
+            row_id = self.store.insert_line(self.episode, vs, ve, text, None, words, source="look")
             lines.append({"id": f"c{row_id}", "vs": vs, "ve": ve, "en": text, "pt": None, "words": words})
             self._context.append(text)
 

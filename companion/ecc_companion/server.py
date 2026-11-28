@@ -61,7 +61,7 @@ from .translator import Translator
 
 log = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 # Only browser extensions may connect; this keeps random web pages from
 # streaming audio into (or reading captions from) the local app.
 ALLOWED_ORIGINS = [re.compile(r"chrome-extension://[a-p]{32}")]

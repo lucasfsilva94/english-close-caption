@@ -1,4 +1,4 @@
-﻿# English CC
+# English CC
 
 Legendas em inglês para animes dublados no navegador (Brave/Chrome), geradas pelo Whisper
 rodando na sua GPU. Feito para treinar listening: você ouve e lê as mesmas palavras.

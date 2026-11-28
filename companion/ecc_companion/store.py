@@ -1,27 +1,33 @@
-"""SQLite cache: transcripts per episode (in video time) and translations."""
+"""SQLite cache: transcripts per episode (in playlist time) and translations."""
 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
+log = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 2
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lines (
     id       INTEGER PRIMARY KEY,
     episode  TEXT NOT NULL,
-    vs       REAL NOT NULL,          -- start, seconds of video time
+    vs       REAL NOT NULL,          -- start, seconds of playlist time
     ve       REAL NOT NULL,          -- end
     en       TEXT NOT NULL,
     pt       TEXT,
-    words    TEXT NOT NULL DEFAULT '[]',  -- [{"w","s","e"}] in video time
-    created  REAL NOT NULL
+    words    TEXT NOT NULL DEFAULT '[]',  -- [{"w","s","e"}] in playlist time
+    created  REAL NOT NULL,
+    source   TEXT NOT NULL DEFAULT 'live'  -- 'look' (lookahead) or 'live'
 );
 CREATE INDEX IF NOT EXISTS lines_episode ON lines (episode, vs);
 
--- Video time ranges already transcribed ahead of time (silences included).
+-- Playlist time ranges already transcribed ahead of time (silences included).
 CREATE TABLE IF NOT EXISTS coverage (
     episode  TEXT NOT NULL,
     s        REAL NOT NULL,
@@ -62,14 +68,33 @@ class Store:
         self._db.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock:
-            self._db.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        version = self._db.execute("PRAGMA user_version").fetchone()[0]
+        has_lines = self._db.execute("SELECT name FROM sqlite_master WHERE name = 'lines'").fetchone() is not None
+        if has_lines and version < 2:
+            # v1 mixed video-time (live) and playlist-time (lookahead) lines with no
+            # way to tell them apart. Saved captions are cheap to redo; the
+            # translation cache and the vocabulary are kept.
+            log.warning("database v%d: clearing saved captions from older versions", version)
+            for table in ("lines", "coverage", "episodes"):
+                self._db.execute(f"DROP TABLE IF EXISTS {table}")  # noqa: S608 - fixed names
+        self._db.executescript(SCHEMA)
+        self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        self._db.commit()
 
     # ---- transcripts -----------------------------------------------------
     def load_lines(self, episode: str) -> list[dict]:
         with self._lock:
             rows = self._db.execute(
-                "SELECT id, vs, ve, en, pt, words FROM lines WHERE episode = ? ORDER BY vs", (episode,)
+                "SELECT id, vs, ve, en, pt, words, source FROM lines WHERE episode = ? ORDER BY vs", (episode,)
             ).fetchall()
+            covered = self._db.execute("SELECT s, e FROM coverage WHERE episode = ?", (episode,)).fetchall()
+
+        def inside_coverage(vs: float, ve: float) -> bool:
+            return any(c["s"] - 0.5 <= vs and ve <= c["e"] + 0.5 for c in covered)
+
         return [
             {
                 "id": f"c{row['id']}",
@@ -80,18 +105,32 @@ class Store:
                 "words": json.loads(row["words"]),
             }
             for row in rows
+            # Where the lookahead has been, its lines are the ones to trust.
+            if row["source"] == "look" or not inside_coverage(row["vs"], row["ve"])
         ]
 
-    def insert_line(self, episode: str, vs: float, ve: float, en: str, pt: str | None, words: list[dict]) -> int:
+    def insert_line(
+        self,
+        episode: str,
+        vs: float,
+        ve: float,
+        en: str,
+        pt: str | None,
+        words: list[dict],
+        source: str = "live",
+    ) -> int:
         with self._lock, self._db:
-            # A line re-captured over the same span replaces the old one.
+            # A line re-captured over the same span replaces the old one; a
+            # lookahead line also replaces any live line it touches.
             self._db.execute(
-                "DELETE FROM lines WHERE episode = ? AND vs < ? AND ve > ? AND (MIN(ve, ?) - MAX(vs, ?)) > 0.5 * (? - ?)",
-                (episode, ve, vs, ve, vs, ve, vs),
+                "DELETE FROM lines WHERE episode = ? AND vs < ? AND ve > ? AND ("
+                " (MIN(ve, ?) - MAX(vs, ?)) > 0.5 * (? - ?)"
+                " OR (? = 'look' AND source = 'live' AND (MIN(ve, ?) - MAX(vs, ?)) > 0.3))",
+                (episode, ve, vs, ve, vs, ve, vs, source, ve, vs),
             )
             cur = self._db.execute(
-                "INSERT INTO lines (episode, vs, ve, en, pt, words, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (episode, vs, ve, en, pt, json.dumps(words), time.time()),
+                "INSERT INTO lines (episode, vs, ve, en, pt, words, created, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (episode, vs, ve, en, pt, json.dumps(words), time.time(), source),
             )
             return int(cur.lastrowid)
 

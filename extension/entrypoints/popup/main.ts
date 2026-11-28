@@ -70,6 +70,7 @@ function renderLookahead(s: CaptionState): void {
         lookaheadEl.title = 'Comparando o som da aba com o do stream. Deixe o vídeo tocando uns 15 s.';
       } else {
         pill(lookaheadEl, progress, 'ok');
+        lookaheadEl.title = `Relógio do player alinhado ao stream: ${s.offset >= 0 ? '+' : ''}${s.offset.toFixed(2)} s`;
       }
       break;
     }

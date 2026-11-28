@@ -2,7 +2,7 @@
 
 export const COMPANION_URL = 'ws://127.0.0.1:8765';
 /** Companion protocol this extension needs (server.py PROTOCOL_VERSION). */
-export const MIN_COMPANION_VERSION = 4;
+export const MIN_COMPANION_VERSION = 5;
 export const OUTDATED_COMPANION =
   'App local desatualizado — clique no ícone CC da bandeja → Sair, e abra o start.bat de novo';
 
