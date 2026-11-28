@@ -30,7 +30,7 @@ from .calibrate import find_offset, has_detail
 from .lookahead import Lookahead
 from .store import Store
 from .transcriber import Emit, Engine, StreamSession
-from .translator import Translator
+from .translator import ENGINES, Translator
 
 log = logging.getLogger(__name__)
 
@@ -86,8 +86,14 @@ class CaptionSession:
         *,
         language: str = "auto",
         episode: str | None = None,
+        translate_all: bool = False,
+        pt_engine: str = "local",
     ) -> None:
         self.translator = translator
+        # "local" translates every line on the GPU (free). With "deepl", only the lines the
+        # viewer asks for are sent, unless translate_all (spends the quota).
+        self.pt_engine = pt_engine if pt_engine in ENGINES else "local"
+        self.translate_all = translate_all
         self.store = store
         self._emit = emit
         self._lock = threading.Lock()
@@ -250,7 +256,8 @@ class CaptionSession:
 
     def _on_lookahead_lines(self, lines: list[dict]) -> None:
         self._emit({"type": "lines", "episode": self.episode, "lines": lines})
-        threading.Thread(target=self._fill_translations, args=(lines,), daemon=True).start()
+        if self._auto():
+            threading.Thread(target=self._fill_translations, args=(lines,), daemon=True).start()
 
     # ---- live lines ------------------------------------------------------
     def _on_stream_event(self, msg: dict) -> None:
@@ -266,7 +273,10 @@ class CaptionSession:
             context = " ".join(self._recent[-2:])
             self._recent = (self._recent + [line.en])[-3:]
         self._emit(msg)
-        self.translator.translate(line.en, context, lambda pt, i=line_id: self._on_translated(i, pt))
+        if self._auto():
+            self.translator.translate(
+                line.en, context, lambda pt, i=line_id: self._on_translated(i, pt), self.pt_engine
+            )
 
     def _on_translated(self, line_id: str, pt: str) -> None:
         with self._lock:
@@ -366,18 +376,55 @@ class CaptionSession:
     def send_transcript(self) -> None:
         episode = self.episode
         lines = self.store.load_lines(episode) if episode else []
+        engine = self.pt_engine
+        for line in lines:  # Portuguese from the engine in use (the other one's may be saved too)
+            line["pt"] = self.translator.cached(line["en"], engine)
         if self.offset is None and episode and lines and not self.store.load_coverage(episode):
             # Only live captions were ever saved here: they are in video time.
             self.offset = 0.0
         self._emit({"type": "transcript", "episode": episode, "offset": self.offset, "lines": lines})
         missing = [line for line in lines if not line["pt"]]
-        if missing:
+        if missing and self._auto():
             threading.Thread(target=self._fill_translations, args=(missing,), daemon=True).start()
 
+    def _auto(self) -> bool:
+        """Translate every line as it arrives (otherwise only on request)."""
+        return self.pt_engine == "local" or self.translate_all
+
+    def set_translate_mode(self, translate_all: bool, engine: str) -> None:
+        engine = engine if engine in ENGINES else "local"
+        was_auto, changed = self._auto(), engine != self.pt_engine
+        self.translate_all, self.pt_engine = translate_all, engine
+        if changed:
+            self.send_transcript()  # same lines, Portuguese from the other engine
+        elif self._auto() and not was_auto and self.episode:
+            self.send_transcript()  # fills what is missing
+
+    def translate_line(self, line_id: str, en: str, context: str) -> None:
+        """One line the viewer wants in Portuguese (hover, T, a clicked word)."""
+        pt = self.translator.translate_now(en, context, self.pt_engine)
+        if not pt:
+            return
+        if line_id.startswith("l"):
+            self._on_translated(line_id, pt)
+            return
+        if line_id.startswith("c") and line_id[1:].isdigit():
+            self.store.set_pt(int(line_id[1:]), pt)
+        self._emit({"type": "translation", "id": line_id, "pt": pt})
+
     def _fill_translations(self, lines: list[dict]) -> None:
+        engine = self.pt_engine
+        if engine == "local":
+            for line, pt in zip(lines, self.translator.translate_many([l["en"] for l in lines], engine)):
+                if pt and engine == self.pt_engine:
+                    self.store.set_pt(int(line["id"][1:]), pt)
+                    self._emit({"type": "translation", "id": line["id"], "pt": pt})
+            return
         previous: list[str] = []
         for line in lines:
-            pt = self.translator.translate_now(line["en"], " ".join(previous[-2:]))
+            if engine != self.pt_engine:
+                return  # the viewer switched engines
+            pt = self.translator.translate_now(line["en"], " ".join(previous[-2:]), engine)
             previous.append(line["en"])
             if not pt:
                 if self.translator.state != "ok":

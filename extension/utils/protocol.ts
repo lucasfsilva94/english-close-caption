@@ -2,7 +2,7 @@
 
 export const COMPANION_URL = 'ws://127.0.0.1:8765';
 /** Companion protocol this extension needs (server.py PROTOCOL_VERSION). */
-export const MIN_COMPANION_VERSION = 8;
+export const MIN_COMPANION_VERSION = 10;
 export const OUTDATED_COMPANION =
   'App local desatualizado — clique no ícone CC da bandeja → Sair, e abra o start.bat de novo';
 
@@ -16,11 +16,16 @@ export interface EngineInfo {
   warning?: string | null;
 }
 
+/** state/message are DeepL's; local is the translator that runs on the PC. */
 export interface TranslatorInfo {
   state: 'ok' | 'missing-key' | 'error' | 'unknown';
   message: string | null;
   target: string;
+  local?: { state: 'idle' | 'loading' | 'ok' | 'error'; message: string | null };
 }
+
+/** Who translates to Portuguese: the model on the PC (free) or DeepL (better, spends quota). */
+export type PtEngine = 'local' | 'deepl';
 
 export interface Word {
   w: string;
@@ -97,6 +102,9 @@ export type CompanionRequest =
   | { type: 'diagnostic'; requests: string[] }
   | { type: 'dump'; note: string }
   | { type: 'lookup'; word: string; sentence: string }
+  /** Defaults: local engine (every line, free); with DeepL and all=false, only lines asked for with translate-line. */
+  | { type: 'translate-mode'; engine: PtEngine; all: boolean }
+  | { type: 'translate-line'; id: string; en: string; context: string }
   | {
       type: 'save-word';
       word: string;
@@ -170,8 +178,22 @@ export interface Settings {
   hidden: boolean;
   /** Highlight each word as it is spoken. */
   karaoke: boolean;
+  /** Who translates to Portuguese. */
+  ptEngine: PtEngine;
+  /** DeepL only: translate every line ahead of time (spends quota); otherwise only lines you look at. */
+  ptAll: boolean;
 }
-export const DEFAULT_SETTINGS: Settings = { showPt: false, autoPause: false, hidden: false, karaoke: true };
+export const DEFAULT_SETTINGS: Settings = {
+  showPt: false,
+  autoPause: false,
+  hidden: false,
+  karaoke: true,
+  ptEngine: 'local',
+  ptAll: false,
+};
+
+/** Whether the companion needs to be told (it starts with the local engine, nothing ahead). */
+export const translateModeOf = (s: Settings) => ({ engine: s.ptEngine, all: s.ptEngine === 'deepl' && s.ptAll });
 
 export async function loadSettings(): Promise<Settings> {
   const data = await chrome.storage.local.get(SETTINGS_KEY);

@@ -13,6 +13,7 @@ import {
   SETTINGS_KEY,
   loadSettings,
   saveSettings,
+  translateModeOf,
   type CaptionState,
   type HotkeyAction,
   type OverlayEvent,
@@ -67,6 +68,7 @@ export default defineContentScript({
           onLineTimed: (id, vs, ve) => toCompanion({ type: 'line-timed', id, vs, ve }),
           onPlayhead: (t, playing, rate) => toCompanion({ type: 'playhead', t, playing, rate }),
           lookup: (word, sentence) => toCompanion({ type: 'lookup', word, sentence }),
+          translateLine: (id, en, context) => toCompanion({ type: 'translate-line', id, en, context }),
           saveWord: (item) => toCompanion({ type: 'save-word', ...item, episode: state?.episode ?? null }),
         });
         overlay.setSettings(settings);
@@ -74,12 +76,20 @@ export default defineContentScript({
       if (state) overlay.setEpisode(state.episode);
       const isNew = overlay.attach(video);
       // A player that appears mid-session missed the transcript sent at start.
-      if (isNew) toCompanion({ type: 'get-transcript' });
+      if (isNew) {
+        toCompanion({ type: 'translate-mode', ...translateModeOf(settings) });
+        toCompanion({ type: 'get-transcript' });
+      }
       return overlay;
     }
 
     function applyState(next: CaptionState | null): void {
+      const wasOpen = state?.connection === 'open';
       state = next;
+      // A new connection starts with the local translator; tell it if the viewer chose otherwise.
+      if (!wasOpen && next?.connection === 'open' && overlay && settings.ptEngine !== 'local') {
+        toCompanion({ type: 'translate-mode', ...translateModeOf(settings) });
+      }
       if (!active()) {
         if (next) overlay?.showState(next);
         overlay?.detach();
@@ -112,8 +122,12 @@ export default defineContentScript({
     });
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local' || !changes[SETTINGS_KEY]) return;
+      const prev = settings;
       settings = { ...DEFAULT_SETTINGS, ...(changes[SETTINGS_KEY].newValue as Partial<Settings>) };
       overlay?.setSettings(settings);
+      if (overlay && JSON.stringify(translateModeOf(prev)) !== JSON.stringify(translateModeOf(settings))) {
+        toCompanion({ type: 'translate-mode', ...translateModeOf(settings) });
+      }
     });
 
     const isTyping = (target: EventTarget | null): boolean => {

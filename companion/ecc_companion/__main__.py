@@ -88,6 +88,8 @@ def main() -> int:
     def load_model() -> None:
         try:
             engine.load()
+            # Then the free local translator (default engine), so the first lines aren't kept waiting.
+            translator.local.preload(translator.target())
         except Exception as exc:  # noqa: BLE001
             log.exception("could not load any model")
             engine.state = "error"

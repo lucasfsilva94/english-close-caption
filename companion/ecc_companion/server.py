@@ -13,6 +13,10 @@ client -> server
   text   {"type": "playhead", "t": 812.4, "playing": true, "rate": 1.0}
   text   {"type": "lookahead-status"}
   text   {"type": "lookup", "word", "sentence"}                 translate one word in context
+  text   {"type": "translate-mode", "engine": "local" | "deepl", "all": false}
+                                                                local (default) translates every line on the
+                                                                GPU; DeepL only on request unless all=true
+  text   {"type": "translate-line", "id", "en", "context"}      Portuguese for one line, on request
   text   {"type": "save-word", "word", "word_pt", "sentence", "sentence_pt", "episode", "vs"}
   text   {"type": "vocab-list", "limit": 50}
   text   {"type": "usage"}
@@ -61,7 +65,7 @@ from .translator import Translator
 
 log = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 8
+PROTOCOL_VERSION = 10
 # Only browser extensions may connect; this keeps random web pages from
 # streaming audio into (or reading captions from) the local app.
 ALLOWED_ORIGINS = [re.compile(r"chrome-extension://[a-p]{32}")]
@@ -85,6 +89,9 @@ class CaptionServer:
     async def handler(self, ws: ServerConnection) -> None:
         loop = asyncio.get_running_loop()
         session: CaptionSession | None = None
+        translate_all = False  # extension settings: DeepL only on request by default
+        pt_engine = "local"
+        pending: set[asyncio.Task] = set()  # lookups in flight (keeps them referenced)
         self.clients += 1
         log.info("client connected (%d)", self.clients)
 
@@ -133,6 +140,8 @@ class CaptionServer:
                         emit,
                         language=msg.get("language", "auto"),
                         episode=msg.get("episode") or None,
+                        translate_all=translate_all,
+                        pt_engine=pt_engine,
                     )
                     log.info("session started (language=%s, episode=%s)", msg.get("language"), msg.get("episode"))
                     await loop.run_in_executor(None, session.send_transcript)
@@ -171,11 +180,30 @@ class CaptionServer:
                         continue
                 elif kind == "lookahead-status" and session is not None:
                     await send(session.lookahead_status())
+                elif kind == "translate-mode":
+                    translate_all = bool(msg.get("all"))
+                    pt_engine = "deepl" if msg.get("engine") == "deepl" else "local"
+                    if session is not None:
+                        await loop.run_in_executor(None, session.set_translate_mode, translate_all, pt_engine)
+                elif kind == "translate-line" and session is not None:
+                    en = str(msg.get("en") or "").strip()[:500]
+                    if en:  # not awaited: DeepL takes a moment, keep reading messages
+                        loop.run_in_executor(
+                            None, session.translate_line, str(msg.get("id") or ""), en, str(msg.get("context") or "")[:1000]
+                        )
                 elif kind == "lookup":
                     word = str(msg.get("word") or "").strip()[:64]
                     sentence = str(msg.get("sentence") or "")[:500]
-                    pt = await loop.run_in_executor(None, self.translator.translate_word, word, sentence) if word else None
-                    await send({"type": "lookup-result", "word": word, "sentence": sentence, "pt": pt})
+
+                    async def lookup(word: str = word, sentence: str = sentence, engine: str = pt_engine) -> None:
+                        pt = await loop.run_in_executor(None, self.translator.translate_word, word, sentence, engine)
+                        await send({"type": "lookup-result", "word": word, "sentence": sentence, "pt": pt})
+
+                    if word:  # in the background: the first local lookup may wait for the model download
+                        pending.add(task := asyncio.create_task(lookup()))
+                        task.add_done_callback(pending.discard)
+                    else:
+                        await send({"type": "lookup-result", "word": word, "sentence": sentence, "pt": None})
                 elif kind == "save-word":
                     item = {k: msg.get(k) for k in ("word", "word_pt", "sentence", "sentence_pt", "episode", "vs")}
                     if item["word"] and item["sentence"]:

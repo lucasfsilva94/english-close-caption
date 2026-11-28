@@ -80,6 +80,7 @@ const STYLE = `
 .line.previous { color: rgba(255, 255, 255, 0.6); font-size: 0.78em; }
 .line.partial { color: rgba(255, 255, 255, 0.78); font-style: italic; }
 .line.pt { color: #fde68a; font-size: 0.8em; }
+.line.pt.waiting { opacity: 0.6; font-style: italic; }
 .w { cursor: pointer; border-radius: 3px; transition: color 80ms linear; }
 .w:hover { background: rgba(96, 165, 250, 0.35); }
 .karaoke .w.upcoming { color: rgba(255, 255, 255, 0.55); }
@@ -145,6 +146,8 @@ const HOLD_S = 1.0;
 const MIN_SHOW_S = 2.5;
 const MAX_SHOW_S = 6;
 const PARTIAL_TTL_MS = 4000;
+/** How long "traduzindo…" shows while DeepL answers. */
+const PT_WAIT_MS = 5000;
 const PLAYHEAD_EVERY_MS = 2000;
 const SPEEDS = [0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 1];
 
@@ -164,6 +167,8 @@ export interface OverlayHooks {
   /** Where the video is, so the lookahead works ahead of it. */
   onPlayhead(t: number, playing: boolean, rate: number): void;
   lookup(word: string, sentence: string): void;
+  /** Portuguese for one line (DeepL is only asked for lines the viewer looks at). */
+  translateLine(id: string, en: string, context: string): void;
   saveWord(item: { word: string; word_pt: string | null; sentence: string; sentence_pt: string | null; vs: number | null }): void;
 }
 
@@ -185,6 +190,8 @@ export class CaptionOverlay {
   /** playlist time - video time; null until the companion has measured it. */
   private offset: number | null = null;
   private pendingPt = new Map<string, string>();
+  /** Lines whose Portuguese was asked for (id -> when), so each is asked once. */
+  private ptAsked = new Map<string, number>();
   private partial: { text: string; at: number } | null = null;
   private episode: string | null = null;
   private playingSince: number | null = null;
@@ -328,6 +335,12 @@ export class CaptionOverlay {
     }
     if (prev.hidden !== next.hidden) this.flash(next.hidden ? 'Legenda escondida (C mostra)' : 'Legenda visível');
     if (prev.showPt !== next.showPt) this.flash(next.showPt ? 'Português sempre visível' : 'Português só no mouse');
+    if (prev.ptEngine !== next.ptEngine) {
+      this.ptAsked.clear();
+      this.flash(next.ptEngine === 'local' ? 'Português pelo tradutor local (grátis)' : 'Português pelo DeepL');
+    } else if (prev.ptAll !== next.ptAll && next.ptEngine === 'deepl') {
+      this.flash(next.ptAll ? 'DeepL traduzindo todas as frases (gasta mais cota)' : 'DeepL só nas frases que você pedir');
+    }
   }
 
   hotkey(action: HotkeyAction): void {
@@ -411,6 +424,7 @@ export class CaptionOverlay {
     this.rawCache.clear();
     this.offset = null;
     this.pendingPt.clear();
+    this.ptAsked.clear();
     this.autoPausedAt.clear();
     this.partial = null;
     this.signature = '';
@@ -437,8 +451,19 @@ export class CaptionOverlay {
     } else if (state.error) {
       text = state.error;
       tone = 'bad';
-    } else if (state.translator && state.translator.state !== 'ok' && state.translator.state !== 'unknown') {
-      text = `Português indisponível: ${state.translator.message ?? state.translator.state}`;
+    } else if (this.settings.ptEngine === 'local' && state.translator?.local?.state === 'loading') {
+      text = state.translator.local.message ?? 'Carregando o tradutor local…';
+      sticky = false;
+    } else if (this.settings.ptEngine === 'local' && state.translator?.local?.state === 'error') {
+      text = state.translator.local.message ?? 'Tradutor local indisponível';
+      sticky = false;
+    } else if (
+      this.settings.ptEngine === 'deepl' &&
+      state.translator &&
+      state.translator.state !== 'ok' &&
+      state.translator.state !== 'unknown'
+    ) {
+      text = `Português (DeepL) indisponível: ${state.translator.message ?? state.translator.state}`;
       sticky = false;
     } else if (state.connection === 'open') {
       text = state.lookahead?.state === 'running' || state.lookahead?.state === 'done' ? 'Legendas ligadas — sem atraso' : 'Legendas ligadas';
@@ -497,6 +522,10 @@ export class CaptionOverlay {
         const line = this.lines.get(event.id);
         if (line) line.pt = event.pt;
         else if (!raw) this.pendingPt.set(event.id, event.pt);
+        if (this.popover && !this.popover.sentencePt && line && this.popover.sentence === line.en) {
+          this.popover.sentencePt = event.pt;
+          this.renderPopover();
+        }
         break;
       }
       case 'lookup-result':
@@ -614,6 +643,7 @@ export class CaptionOverlay {
     const line = this.lines.get(el.dataset.line ?? '');
     const word = cleanWord(el.textContent ?? '');
     if (!line || !word) return;
+    this.askPt(line);
     const video = this.video;
     const resume = !!video && !video.paused;
     video?.pause();
@@ -628,6 +658,21 @@ export class CaptionOverlay {
     };
     this.renderPopover();
     this.hooks.lookup(word, line.en);
+  }
+
+  /** Asks the companion for a line's Portuguese once; true while the answer is pending. */
+  private askPt(line: Line): boolean {
+    if (line.pt) return false;
+    const asked = this.ptAsked.get(line.id);
+    if (asked !== undefined) return performance.now() - asked < PT_WAIT_MS;
+    this.ptAsked.set(line.id, performance.now());
+    const before = [...this.lines.values()]
+      .filter((l) => l.vs < line.vs && l.id !== line.id)
+      .sort((a, b) => a.vs - b.vs)
+      .slice(-2)
+      .map((l) => l.en);
+    this.hooks.translateLine(line.id, line.en, before.join(' '));
+    return true;
   }
 
   private closePopover(resume = true): void {
@@ -646,7 +691,11 @@ export class CaptionOverlay {
     }
     const div = (cls: string, text: string) => Object.assign(document.createElement('div'), { className: cls, textContent: text });
     const wordPt =
-      p.wordPt === undefined ? 'traduzindo…' : p.wordPt === null ? '(sem tradução — confira o DeepL)' : p.wordPt;
+      p.wordPt === undefined
+        ? 'traduzindo…'
+        : p.wordPt === null
+          ? `(sem tradução — confira ${this.settings.ptEngine === 'local' ? 'o tradutor local' : 'o DeepL'})`
+          : p.wordPt;
     const save = Object.assign(document.createElement('button'), {
       className: 'primary',
       textContent: p.saved ? 'Salva ✓' : 'Salvar palavra',
@@ -694,8 +743,9 @@ export class CaptionOverlay {
     const karaoke = this.settings.karaoke && newest?.timed && newest.words.length > 0 && !partial;
     // Index of the word being spoken (changes the highlight).
     const wordIdx = karaoke ? newest!.words.findIndex((w) => t < w.e) : -1;
+    const ptWaiting = ptOn && !!newest && !partial && this.askPt(newest);
 
-    const signature = JSON.stringify([visible.map((l) => [l.id, l.pt]), partial, ptOn, wordIdx]);
+    const signature = JSON.stringify([visible.map((l) => [l.id, l.pt]), partial, ptOn, wordIdx, ptWaiting]);
     if (signature === this.signature) return;
     this.signature = signature;
 
@@ -734,6 +784,7 @@ export class CaptionOverlay {
         wordsInto(el, line, isNewest && !!karaoke);
       }
       if (newest?.pt && ptOn) lineEl('pt').textContent = newest.pt;
+      else if (ptWaiting) lineEl('pt waiting').textContent = 'traduzindo…';
     }
     this.captionsEl.replaceChildren(...els);
     this.captionsEl.hidden = els.length === 0;

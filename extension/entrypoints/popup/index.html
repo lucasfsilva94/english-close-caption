@@ -25,10 +25,16 @@
         <span id="lookahead" class="pill">—</span>
       </div>
       <div class="row">
-        <span class="label">Português (DeepL)</span>
+        <span class="label">Português</span>
         <span id="deepl" class="pill">—</span>
       </div>
     </section>
+
+    <div class="engine" role="radiogroup" aria-label="Quem traduz para o português">
+      <span class="label">Tradutor</span>
+      <label><input type="radio" name="ptEngine" value="local" /> Local <small class="muted">grátis</small></label>
+      <label><input type="radio" name="ptEngine" value="deepl" /> DeepL <small class="muted">melhor</small></label>
+    </div>
 
     <div class="checks">
       <label class="check">
@@ -42,6 +48,10 @@
       <label class="check">
         <input id="karaoke" type="checkbox" />
         <span>Destacar a palavra falada (karaokê)</span>
+      </label>
+      <label class="check" id="ptAllRow">
+        <input id="ptAll" type="checkbox" />
+        <span>Traduzir todas as frases antes <small class="muted">(gasta mais DeepL)</small></span>
       </label>
     </div>
 
@@ -71,7 +81,8 @@
     <button id="toggle" type="button">Ligar legenda nesta aba</button>
 
     <p class="hint">
-      Ligue com o episódio aberto. Passe o mouse na legenda (ou aperte <kbd>T</kbd>) para ver o português.
+      Ligue com o episódio aberto. Passe o mouse na legenda (ou aperte <kbd>T</kbd>) para ver o português:
+      o tradutor local é grátis; com o DeepL, só as frases que você pedir gastam cota.
       Episódios já assistidos carregam a legenda salva, sem atraso.
     </p>
 

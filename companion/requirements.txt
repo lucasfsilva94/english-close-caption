@@ -1,4 +1,6 @@
 faster-whisper>=1.1
+# Local EN->PT translator (OPUS-MT on CTranslate2)
+sentencepiece
 websockets>=14
 numpy
 pystray

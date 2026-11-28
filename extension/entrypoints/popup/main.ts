@@ -8,6 +8,7 @@ import {
   type CaptionState,
   type CompanionEvent,
   type PopupRequest,
+  type PtEngine,
   type Settings,
   type TranslatorInfo,
 } from '@/utils/protocol';
@@ -22,13 +23,18 @@ const boxes = {
   showPt: document.getElementById('showPt') as HTMLInputElement,
   autoPause: document.getElementById('autoPause') as HTMLInputElement,
   karaoke: document.getElementById('karaoke') as HTMLInputElement,
+  ptAll: document.getElementById('ptAll') as HTMLInputElement,
 };
+const engineRadios = [...document.querySelectorAll<HTMLInputElement>('input[name="ptEngine"]')];
+const ptAllRow = document.getElementById('ptAllRow')!;
 const vocabCountEl = document.getElementById('vocabCount')!;
 const vocabListEl = document.getElementById('vocabList')!;
 
 let activeTab: chrome.tabs.Tab | undefined;
 let state: CaptionState | null = null;
 let settings: Settings = DEFAULT_SETTINGS;
+let lastTranslator: TranslatorInfo | null = null;
+let deeplUsage: { count: number; limit: number } | null = null;
 
 const numberFmt = new Intl.NumberFormat('pt-BR');
 
@@ -83,10 +89,26 @@ function renderLookahead(s: CaptionState): void {
 }
 
 function renderTranslator(info: TranslatorInfo | null | undefined): void {
+  if (info) lastTranslator = info;
+  info = lastTranslator;
   if (!info) return;
-  if (info.state === 'missing-key') pill(deeplEl, 'sem chave', 'warn');
+  deeplEl.title = '';
+  if (settings.ptEngine === 'local') {
+    const local = info.local;
+    if (local?.state === 'loading') pill(deeplEl, 'baixando tradutor…', 'warn');
+    else if (local?.state === 'error') pill(deeplEl, 'tradutor local com erro', 'bad');
+    else pill(deeplEl, 'local · grátis', 'ok');
+    deeplEl.title = local?.message ?? 'OPUS-MT rodando no seu PC';
+  } else if (info.state === 'missing-key') pill(deeplEl, 'DeepL sem chave', 'warn');
   else if (info.state === 'error') pill(deeplEl, info.message ?? 'erro', 'bad');
-  else pill(deeplEl, 'ok', 'ok');
+  else if (deeplUsage) {
+    const pct = Math.round((deeplUsage.count / deeplUsage.limit) * 100);
+    pill(
+      deeplEl,
+      `DeepL ${numberFmt.format(deeplUsage.count)} / ${numberFmt.format(deeplUsage.limit)} (${pct}%)`,
+      pct >= 90 ? 'warn' : 'ok',
+    );
+  } else pill(deeplEl, 'DeepL ok', 'ok');
 }
 
 function renderVocab(count: number, items: { word: string; word_pt: string | null }[]): void {
@@ -136,8 +158,8 @@ function probeCompanion(): void {
       done();
     } else if (ev.type === 'usage') {
       if (ev.count != null && ev.limit) {
-        const pct = Math.round((ev.count / ev.limit) * 100);
-        pill(deeplEl, `${numberFmt.format(ev.count)} / ${numberFmt.format(ev.limit)} (${pct}%)`, pct >= 90 ? 'warn' : 'ok');
+        deeplUsage = { count: ev.count, limit: ev.limit };
+        renderTranslator(null);
       }
       done();
     }
@@ -174,6 +196,8 @@ function render(): void {
   toggle.textContent = here ? 'Desligar legenda' : 'Ligar legenda nesta aba';
   toggle.classList.toggle('stop', here);
   for (const [name, box] of Object.entries(boxes)) box.checked = settings[name as keyof typeof boxes];
+  for (const radio of engineRadios) radio.checked = radio.value === settings.ptEngine;
+  ptAllRow.hidden = settings.ptEngine !== 'deepl';
 }
 
 async function onToggle(): Promise<void> {
@@ -212,6 +236,14 @@ async function init(): Promise<void> {
   for (const [name, box] of Object.entries(boxes)) {
     box.addEventListener('change', async () => {
       settings = await saveSettings({ [name]: box.checked });
+    });
+  }
+  for (const radio of engineRadios) {
+    radio.addEventListener('change', async () => {
+      if (!radio.checked) return;
+      settings = await saveSettings({ ptEngine: radio.value as PtEngine });
+      render();
+      renderTranslator(null);
     });
   }
   chrome.storage.session.onChanged.addListener((changes) => {

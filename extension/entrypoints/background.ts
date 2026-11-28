@@ -237,7 +237,7 @@ export default defineBackground(() => {
         } else if (ev.type === 'status') {
           setState({ engine: { state: ev.state, model: ev.model, device: ev.device, warning: ev.warning } });
         } else if (ev.type === 'translator') {
-          setState({ translator: { state: ev.state, message: ev.message, target: ev.target } });
+          setState({ translator: { state: ev.state, message: ev.message, target: ev.target, local: ev.local } });
         } else if (ev.type === 'lookahead') {
           const { type: _type, ...info } = ev;
           setState({ lookahead: info });

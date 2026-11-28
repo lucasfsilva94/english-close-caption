@@ -1,4 +1,4 @@
-"""English -> Portuguese via the DeepL API (with a local cache)."""
+"""English -> Portuguese via the DeepL API or the local model (local_mt), with a cache."""
 
 from __future__ import annotations
 
@@ -12,11 +12,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable
 
 from . import config
+from .local_mt import LocalMT
 from .store import Store
 
 log = logging.getLogger(__name__)
 
 TIMEOUT_S = 10
+# "local": OPUS-MT on this PC (free, unlimited); "deepl": better, spends the DeepL quota.
+ENGINES = ("local", "deepl")
 
 
 class DeepLError(Exception):
@@ -33,12 +36,22 @@ class Translator:
         self.message: str | None = None
         self._listeners: list[Callable[[dict], None]] = []
         self._lock = threading.Lock()
+        self.local = LocalMT()
+        self.local.on_change(self._notify)
         self._refresh_key_state()
 
     # ---- status ----------------------------------------------------------
     def info(self) -> dict:
         self._refresh_key_state()
-        return {"state": self.state, "message": self.message, "target": self._target()}
+        return self._info()
+
+    def _info(self) -> dict:
+        return {
+            "state": self.state,
+            "message": self.message,
+            "target": self._target(),
+            "local": {"state": self.local.state, "message": self.local.message},
+        }
 
     def on_change(self, listener: Callable[[dict], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -48,7 +61,10 @@ class Translator:
         if (state, message) == (self.state, self.message):
             return
         self.state, self.message = state, message
-        info = {"state": state, "message": message, "target": self._target()}
+        self._notify()
+
+    def _notify(self) -> None:
+        info = self._info()
         for listener in list(self._listeners):
             try:
                 listener(info)
@@ -57,6 +73,9 @@ class Translator:
 
     def _key(self) -> str:
         return str(config.user_config().get("deepl_api_key") or "").strip()
+
+    def target(self) -> str:
+        return self._target()
 
     def _target(self) -> str:
         return str(config.user_config().get("target_lang") or "PT-BR")
@@ -114,12 +133,38 @@ class Translator:
             return None
         return {"count": data.get("character_count", 0), "limit": data.get("character_limit", 0)}
 
-    def translate_now(self, text: str, context: str = "") -> str | None:
+    def cache_target(self, engine: str) -> str:
+        """Key the translations of an engine are cached under."""
+        return self._target() if engine == "deepl" else f"{self._target()}@local"
+
+    def _local(self, texts: list[str], cache_keys: list[str] | None = None) -> list[str | None]:
+        target = self.cache_target("local")
+        out = self.local.translate(texts, self._target())
+        for key, pt in zip(cache_keys or texts, out):
+            if pt:
+                self.store.put_translation(key, target, pt)
+        return out
+
+    def cached(self, text: str, engine: str) -> str | None:
+        return self.store.get_translation(text, self.cache_target(engine))
+
+    def translate_many(self, texts: list[str], engine: str) -> list[str | None]:
+        """Local engine: one batch on the GPU (cache first). DeepL: use translate_now per line."""
+        out = [self.cached(t, engine) for t in texts]
+        missing = [i for i, pt in enumerate(out) if pt is None]
+        if missing:
+            for i, pt in zip(missing, self._local([texts[i] for i in missing])):
+                out[i] = pt
+        return out
+
+    def translate_now(self, text: str, context: str = "", engine: str = "deepl") -> str | None:
         """Blocking translation; returns None when unavailable."""
         target = self._target()
-        cached = self.store.get_translation(text, target)
+        cached = self.cached(text, engine)
         if cached is not None:
             return cached
+        if engine == "local":
+            return self._local([text])[0]
         self._refresh_key_state()
         if self.state == "missing-key":
             return None
@@ -142,13 +187,18 @@ class Translator:
         self.store.put_translation(text, target, out)
         return out
 
-    def translate_word(self, word: str, sentence: str) -> str | None:
-        """A single word, translated in the sense it has in this sentence."""
+    def translate_word(self, word: str, sentence: str, engine: str = "deepl") -> str | None:
+        """A single word, translated in the sense it has in this sentence (DeepL) or alone (local)."""
         target = self._target()
         cache_key = f"{word}␟{sentence}"
-        cached = self.store.get_translation(cache_key, target)
+        cached = self.cached(cache_key, engine)
         if cached is not None:
             return cached
+        if engine == "local":
+            out = self.local.translate_word(word, self._target())
+            if out:
+                self.store.put_translation(cache_key, self.cache_target("local"), out)
+            return out
         self._refresh_key_state()
         if self.state == "missing-key":
             return None
@@ -164,9 +214,9 @@ class Translator:
         self.store.put_translation(cache_key, target, out)
         return out
 
-    def translate(self, text: str, context: str, done: Callable[[str], None]) -> Future:
+    def translate(self, text: str, context: str, done: Callable[[str], None], engine: str = "deepl") -> Future:
         def job() -> None:
-            result = self.translate_now(text, context)
+            result = self.translate_now(text, context, engine)
             if result:
                 done(result)
 
