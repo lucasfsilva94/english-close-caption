@@ -61,7 +61,7 @@ from .translator import Translator
 
 log = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 6
+PROTOCOL_VERSION = 7
 # Only browser extensions may connect; this keeps random web pages from
 # streaming audio into (or reading captions from) the local app.
 ALLOWED_ORIGINS = [re.compile(r"chrome-extension://[a-p]{32}")]
@@ -152,6 +152,13 @@ class CaptionServer:
                     text = msg.get("text") if isinstance(msg.get("text"), str) else None
                     if url.startswith(("http://", "https://")):
                         await loop.run_in_executor(None, session.start_lookahead, url, headers, text)
+                elif kind == "dump" and session is not None:
+                    try:
+                        folder = await loop.run_in_executor(None, session.dump, str(msg.get("note") or ""))
+                        await send({"type": "dumped", "folder": folder, "error": None})
+                    except Exception as exc:  # noqa: BLE001
+                        log.exception("debug dump failed")
+                        await send({"type": "dumped", "folder": None, "error": str(exc)[:200]})
                 elif kind == "diagnostic":
                     requests = [str(r)[:200] for r in (msg.get("requests") or [])][:60]
                     log.warning("no HLS playlist found in the tab; its last %d requests:", len(requests))

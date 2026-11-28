@@ -1,4 +1,5 @@
 # Python
+companion/debug/
 companion/.venv/
 __pycache__/
 *.pyc

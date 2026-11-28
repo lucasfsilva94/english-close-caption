@@ -316,8 +316,8 @@ class Lookahead:
             clip_start = win_start + a / SR
             clip_segments, _ = self.engine.transcribe_clip(audio[a:b], language=self.language)
             extra = [c for c in self._lines_from(clip_segments, clip_start) if not self._overlaps_any(c, candidates)]
-            if extra:
-                log.info("lookahead: second pass %.1f–%.1f s found %r", g_start, g_end, [c[2] for c in extra])
+            raw = [f"{s.text.strip()} (ns {s.no_speech_prob:.2f}, lp {s.avg_logprob:.2f}, cr {s.compression_ratio:.1f})" for s in clip_segments]
+            log.info("lookahead: second pass %.1f–%.1f s heard %r, kept %r", g_start, g_end, raw, [c[2] for c in extra])
             candidates.extend(extra)
         candidates.sort(key=lambda c: c[0])
 

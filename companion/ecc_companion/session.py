@@ -15,11 +15,17 @@ Live line flow:
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
+import wave
 from dataclasses import dataclass
+from pathlib import Path
 
+import numpy as np
+
+from . import config
 from .calibrate import find_offset, has_detail
 from .lookahead import Lookahead
 from .store import Store
@@ -35,6 +41,18 @@ CALIBRATE_CHUNK_S = 12.0
 CALIBRATE_SEARCH_S = 25.0
 CALIBRATE_EVERY_S, RECHECK_EVERY_S = 4.0, 60.0
 MAX_FAILED_MATCHES = 8
+# Key D saves the last stretch here (the repo folder, outside AppData).
+DEBUG_DIR = Path(__file__).resolve().parent.parent / "debug"
+DUMP_BEFORE_S, DUMP_AFTER_S = 45.0, 3.0
+
+
+def _write_wav(path: Path, audio: np.ndarray) -> None:
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(config.SAMPLE_RATE)
+        w.writeframes(pcm.tobytes())
 
 
 @dataclass
@@ -278,6 +296,47 @@ class CaptionSession:
             line.row_id = row_id
             if line.pt and line.pt != pt:  # translation landed while inserting
                 self.store.set_pt(row_id, line.pt)
+
+    # ---- debugging --------------------------------------------------------
+    def dump(self, note: str = "") -> str:
+        """Saves the last ~45 s (playlist + tab audio, captions, log) for analysis."""
+        folder = DEBUG_DIR / time.strftime("%Y%m%d-%H%M%S")
+        folder.mkdir(parents=True, exist_ok=True)
+        video = self.playhead()
+        playlist_t = self.playlist_playhead()
+        info: dict = {
+            "note": note[:300],
+            "episode": self.episode,
+            "video_playhead": round(video, 2),
+            "offset": self.offset,
+            "playlist_playhead": round(playlist_t, 2),
+        }
+        look = self.lookahead
+        if look is not None:
+            info["lookahead"] = look.status()
+            got = look.audio_between(playlist_t - DUMP_BEFORE_S, playlist_t + DUMP_AFTER_S)
+            if got is not None:
+                _write_wav(folder / "playlist.wav", got[0])
+                info["playlist_wav_start"] = round(got[1], 3)
+        s_end = self.stream.stream_time()
+        for span in (40.0, 30.0, 20.0):
+            tab = self.stream.history(s_end - span, s_end)
+            if tab is not None:
+                _write_wav(folder / "tab.wav", tab)
+                start_video = self._video_at_stream(s_end - span)
+                info["tab_wav_video_start"] = None if start_video is None else round(start_video, 3)
+                break
+        if self.episode:
+            lo, hi = playlist_t - DUMP_BEFORE_S - 5, playlist_t + DUMP_AFTER_S + 5
+            info["lines"] = [l for l in self.store.load_lines(self.episode) if l["ve"] >= lo and l["vs"] <= hi]
+        (folder / "info.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+        try:
+            log_lines = (config.log_dir() / "companion.log").read_text(encoding="utf-8", errors="replace").splitlines()
+            (folder / "companion.log").write_text("\n".join(log_lines[-600:]) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        log.info("debug dump: %s (video %.1f s, playlist %.1f s)", folder, video, playlist_t)
+        return folder.name
 
     # ---- cached transcript -----------------------------------------------
     def set_episode(self, episode: str | None) -> None:

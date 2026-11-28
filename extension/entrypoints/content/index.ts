@@ -142,6 +142,9 @@ export default defineContentScript({
           }
         } else if (key in actions) {
           if (!e.repeat) void request({ type: 'hotkey', action: actions[key]! });
+        } else if (key === 'd') {
+          // Saves the last ~45 s (audio, captions, log) for debugging missed lines.
+          if (!e.repeat) void request({ type: 'to-companion', payload: { type: 'dump', note: location.href } });
         } else if (key === ' ' && settings.autoPause) {
           // With auto-pause on we own Space, wherever the focus is.
           if (!e.repeat) void request({ type: 'hotkey', action: 'play-pause' });

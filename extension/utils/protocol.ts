@@ -2,7 +2,7 @@
 
 export const COMPANION_URL = 'ws://127.0.0.1:8765';
 /** Companion protocol this extension needs (server.py PROTOCOL_VERSION). */
-export const MIN_COMPANION_VERSION = 6;
+export const MIN_COMPANION_VERSION = 7;
 export const OUTDATED_COMPANION =
   'App local desatualizado — clique no ícone CC da bandeja → Sair, e abra o start.bat de novo';
 
@@ -81,6 +81,8 @@ export type CompanionEvent =
   | { type: 'lookup-result'; word: string; sentence: string; pt: string | null }
   | { type: 'saved-word'; id: number; word: string; count: number }
   | { type: 'vocab'; count: number; items: VocabItem[] }
+  /** Key D: the last stretch was saved for analysis (folder name, or why not). */
+  | { type: 'dumped'; folder: string | null; error: string | null }
   | { type: 'usage'; count: number | null; limit: number | null }
   | { type: 'error'; message: string }
   | { type: 'pong' };
@@ -93,6 +95,7 @@ export type CompanionRequest =
   | ({ type: 'stream' } & StreamCandidate)
   | { type: 'playhead'; t: number; playing: boolean; rate: number }
   | { type: 'diagnostic'; requests: string[] }
+  | { type: 'dump'; note: string }
   | { type: 'lookup'; word: string; sentence: string }
   | {
       type: 'save-word';

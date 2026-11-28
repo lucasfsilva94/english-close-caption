@@ -512,6 +512,9 @@ export class CaptionOverlay {
           this.flash(`Salva! Vocabulário: ${event.count} palavras`);
         }
         return;
+      case 'dumped':
+        this.flash(event.folder ? `Trecho salvo para análise: ${event.folder}` : `Não deu para salvar o trecho: ${event.error}`);
+        return;
       default:
         return;
     }
