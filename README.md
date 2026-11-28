@@ -1,4 +1,4 @@
-# English CC
+﻿# English CC
 
 Legendas em inglês para animes dublados no navegador (Brave/Chrome), geradas pelo Whisper
 rodando na sua GPU. Feito para treinar listening: você ouve e lê as mesmas palavras.
@@ -80,7 +80,7 @@ Depois de mudar o código: `npm run build` e clique em ↻ na extensão.
    (ponto amarelo = carregando, verde = pronto).
 2. Abra o episódio **Dub** no anisuge.tv e dê play.
 3. Clique no ícone da extensão → **Ligar legenda nesta aba**.
-4. No popup, a linha **Sem atraso** mostra quanto do episódio já foi transcrito à frente.
+4. No popup, a linha **Sem atraso** mostra quanto do episódio já foi transcrito à frente. Nos primeiros ~20 s ela fica em **sincronizando…**: o app compara o som da aba com o do stream para alinhar os relógios; até lá, a legenda vem do modo ao vivo.
    Se aparecer "stream não encontrado", recarregue a página com a legenda ligada e dê play.
 
 ### Atalhos (com a legenda ligada)

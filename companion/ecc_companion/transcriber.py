@@ -38,6 +38,8 @@ PARTIAL_INTERVAL_S = 0.6
 MAX_BUFFER_S = 30.0
 PAD_BEFORE_S = 0.25
 PAD_AFTER_S = 0.2
+# Recent raw audio kept for clock calibration.
+HISTORY_S = 40.0
 # Language vote: how many utterances (each at least MIN_VOTE_S long).
 LANG_VOTES = 3
 MIN_VOTE_S = 1.5
@@ -202,6 +204,7 @@ class StreamSession:
         self._buf_t0 = 0.0  # stream time of _buf[0]
         self._new = 0
         self._total = 0  # samples received since the session started
+        self._hist = np.zeros(0, dtype=np.float32)
         self._wake = threading.Event()
         self._closed = False
 
@@ -220,6 +223,8 @@ class StreamSession:
             self._buf = np.concatenate([self._buf, audio])
             self._new += len(audio)
             self._total += len(audio)
+            # Raw recent audio, kept for clock calibration (see calibrate.py).
+            self._hist = np.concatenate([self._hist, audio])[-int(HISTORY_S * SR) :]
             overflow = len(self._buf) - int(MAX_BUFFER_S * SR)
             if overflow > 0:
                 self._buf = self._buf[overflow:]
@@ -234,6 +239,20 @@ class StreamSession:
     def _now(self) -> float:
         """Stream time of the newest audio received (lets the overlay map to video time)."""
         return round(self._total / SR, 2)
+
+    def stream_time(self) -> float:
+        return self._total / SR
+
+    def history(self, start: float, end: float) -> np.ndarray | None:
+        """Raw audio between two stream times, if still in memory."""
+        with self._lock:
+            hist_end = self._total / SR
+            hist_start = hist_end - len(self._hist) / SR
+            if start < hist_start or end > hist_end or end <= start:
+                return None
+            a = int(round((start - hist_start) * SR))
+            b = int(round((end - hist_start) * SR))
+            return self._hist[a:b].copy()
 
     # -- worker --------------------------------------------------------
     def _run(self) -> None:

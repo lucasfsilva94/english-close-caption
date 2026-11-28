@@ -27,6 +27,9 @@ server -> client
   {"type": "translation", "id": "l7" | "c42", "pt": "..."}
   {"type": "transcript", "episode", "lines": [{"id": "c42", "vs", "ve", "en", "pt", "words"}]}
   {"type": "lines", "episode", "lines": [...]}                    new lookahead lines (same shape)
+  {"type": "offset", "episode", "offset": 1.23}                   playlist time = video time + offset
+  (line times in "transcript"/"lines" are playlist time; "transcript" also carries "offset",
+   null while the clocks haven't been matched yet)
   {"type": "lookahead", "state": "idle|starting|running|done|error|not-english", "message",
    "duration", "done", "covered": [[s, e], ...]}
   {"type": "language", "lang": "ja"}
@@ -58,7 +61,7 @@ from .translator import Translator
 
 log = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 # Only browser extensions may connect; this keeps random web pages from
 # streaming audio into (or reading captions from) the local app.
 ALLOWED_ORIGINS = [re.compile(r"chrome-extension://[a-p]{32}")]

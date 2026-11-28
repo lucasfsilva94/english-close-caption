@@ -30,6 +30,7 @@ const initialState = (): CaptionState => ({
   engine: null,
   translator: null,
   lookahead: null,
+  offset: null,
   streams: 0,
   language: null,
   error: null,
@@ -245,6 +246,9 @@ export default defineBackground(() => {
         } else if (ev.type === 'error') {
           setState({ error: ev.message });
         } else if (state.tabId !== null) {
+          if (ev.type === 'offset' || (ev.type === 'transcript' && ev.offset !== state.offset)) {
+            setState({ offset: ev.offset });
+          }
           toTab(state.tabId, { type: 'caption', event: ev });
         }
         break;
@@ -317,7 +321,7 @@ export default defineBackground(() => {
       }
       if (tabId !== state.tabId) return;
       if (episode === state.episode) return;
-      setState({ episode, streams: 0, lookahead: null });
+      setState({ episode, streams: 0, lookahead: null, offset: null });
       sendToCompanion({ type: 'episode', episode });
     });
   });

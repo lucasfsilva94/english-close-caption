@@ -180,6 +180,10 @@ export class CaptionOverlay {
   private stickyStatus: { text: string; tone: Tone } | null = null;
 
   private lines = new Map<string, Line>();
+  /** Cached/lookahead lines as received (playlist time). */
+  private rawCache = new Map<string, TimedLine>();
+  /** playlist time - video time; null until the companion has measured it. */
+  private offset: number | null = null;
   private pendingPt = new Map<string, string>();
   private partial: { text: string; at: number } | null = null;
   private episode: string | null = null;
@@ -404,6 +408,8 @@ export class CaptionOverlay {
     if (episode === this.episode) return;
     this.episode = episode;
     this.lines.clear();
+    this.rawCache.clear();
+    this.offset = null;
     this.pendingPt.clear();
     this.autoPausedAt.clear();
     this.partial = null;
@@ -471,10 +477,13 @@ export class CaptionOverlay {
   handle(event: CompanionEvent): void {
     switch (event.type) {
       case 'transcript':
-        this.loadTranscript(event.episode, event.lines);
+        this.loadTranscript(event.episode, event.offset ?? null, event.lines);
         break;
       case 'lines':
         if (event.episode === this.episode) this.addCached(event.lines);
+        break;
+      case 'offset':
+        if (event.episode === this.episode) this.setOffset(event.offset);
         break;
       case 'partial':
         this.partial = event.text ? { text: event.text, at: performance.now() } : null;
@@ -483,9 +492,11 @@ export class CaptionOverlay {
         this.addLive(event);
         break;
       case 'translation': {
+        const raw = this.rawCache.get(event.id);
+        if (raw) raw.pt = event.pt;
         const line = this.lines.get(event.id);
         if (line) line.pt = event.pt;
-        else this.pendingPt.set(event.id, event.pt);
+        else if (!raw) this.pendingPt.set(event.id, event.pt);
         break;
       }
       case 'lookup-result':
@@ -507,27 +518,49 @@ export class CaptionOverlay {
     this.signature = '';
   }
 
-  private loadTranscript(episode: string | null, cached: TimedLine[]): void {
+  private loadTranscript(episode: string | null, offset: number | null, cached: TimedLine[]): void {
     if (episode !== this.episode) this.setEpisode(episode);
+    this.rawCache.clear();
+    this.offset = offset;
     for (const [id, line] of this.lines) if (line.source === 'cache') this.lines.delete(id);
     this.addCached(cached);
   }
 
-  private addCached(cached: TimedLine[]): void {
-    for (const c of cached) {
-      // A re-transcribed span replaces older cached lines too.
+  /** The companion matched the player's clock to the playlist's: re-place everything. */
+  private setOffset(offset: number): void {
+    this.offset = offset;
+    for (const [id, line] of this.lines) if (line.source === 'cache') this.lines.delete(id);
+    this.addCached([...this.rawCache.values()], false);
+  }
+
+  /** Cached lines arrive in playlist time; they are shown only once the offset is known. */
+  private addCached(cached: TimedLine[], remember = true): void {
+    for (const raw of cached) {
+      if (remember) {
+        // A re-transcribed span replaces older cached lines too.
+        for (const [id, old] of this.rawCache) if (id !== raw.id && overlaps(old, raw)) this.rawCache.delete(id);
+        this.rawCache.set(raw.id, raw);
+      }
+      if (this.offset === null) continue;
+      const shift = -this.offset;
+      const c: TimedLine = {
+        ...raw,
+        vs: raw.vs + shift,
+        ve: raw.ve + shift,
+        words: raw.words.map((w) => ({ w: w.w, s: w.s + shift, e: w.e + shift })),
+      };
       for (const [id, line] of this.lines) if (line.source === 'cache' && line.id !== c.id && overlaps(line, c)) this.lines.delete(id);
       // Drop live lines this session already showed for the same speech.
       for (const [id, line] of this.lines) if (line.source === 'live' && line.timed && overlaps(line, c)) this.lines.delete(id);
       this.lines.set(c.id, {
         ...c,
-        pt: c.pt ?? this.pendingPt.get(c.id) ?? null,
+        pt: raw.pt ?? this.pendingPt.get(c.id) ?? null,
         showFrom: c.vs,
-        showUntil: c.ve + HOLD_S,
+        // Long enough to read, even for a quick line.
+        showUntil: Math.max(c.ve + HOLD_S, c.vs + readingTime(c.en)),
         source: 'cache',
         timed: true,
       });
-      this.pendingPt.delete(c.id);
     }
   }
 

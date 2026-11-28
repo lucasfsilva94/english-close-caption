@@ -85,7 +85,7 @@ class Lookahead:
         text: str | None = None,
         on_lines: Callable[[list[dict]], None],
         on_status: Callable[[dict], None],
-        playhead: Callable[[], float],
+        playhead: Callable[[], float],  # in playlist time
     ) -> None:
         self.engine = engine
         self.store = store
@@ -105,6 +105,8 @@ class Lookahead:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._audio_cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._audio_lock = threading.Lock()
+        self.playlist: MediaPlaylist | None = None
         self._context: list[str] = []
         self._last_commit = -1.0
         self._thread = threading.Thread(target=self._run, name="lookahead", daemon=True)
@@ -113,6 +115,10 @@ class Lookahead:
     # ---- public ------------------------------------------------------------------
     def stop(self) -> None:
         self._stop.set()
+
+    def fail(self, message: str) -> None:
+        self._stop.set()
+        self.state, self.message = "error", message
 
     @property
     def failed(self) -> bool:
@@ -149,6 +155,7 @@ class Lookahead:
             self._set("error", str(exc))
             return
         self.duration = playlist.duration
+        self.playlist = playlist
         log.info("lookahead: %d segments, %.0f s (%s)", len(playlist.segments), self.duration, self.url[:80])
         self._set("running")
 
@@ -185,19 +192,33 @@ class Lookahead:
         return t
 
     def _segment_audio(self, playlist: MediaPlaylist, index: int) -> np.ndarray:
-        cached = self._audio_cache.get(index)
-        if cached is not None:
-            self._audio_cache.move_to_end(index)
-            return cached
+        with self._audio_lock:
+            cached = self._audio_cache.get(index)
+            if cached is not None:
+                self._audio_cache.move_to_end(index)
+                return cached
         seg = playlist.segments[index]
         audio = decode_audio(self.client.segment_bytes(seg))
         # Pin the audio to the playlist timeline so errors never accumulate.
         want = int(round(seg.duration * SR))
         audio = audio[:want] if len(audio) >= want else np.pad(audio, (0, want - len(audio)))
-        self._audio_cache[index] = audio
-        if len(self._audio_cache) > 4:
-            self._audio_cache.popitem(last=False)
+        with self._audio_lock:
+            self._audio_cache[index] = audio
+            while len(self._audio_cache) > 24:
+                self._audio_cache.popitem(last=False)
         return audio
+
+    def audio_between(self, start: float, end: float) -> tuple[np.ndarray, float] | None:
+        """Playlist audio covering [start, end] (clamped); returns (audio, its start time)."""
+        playlist = self.playlist
+        if playlist is None:
+            return None
+        start, end = max(0.0, start), min(end, playlist.duration)
+        if end - start < 1.0:
+            return None
+        first, last = playlist.index_at(start), playlist.index_at(end - 0.01)
+        parts = [self._segment_audio(playlist, i) for i in range(first, last + 1)]
+        return np.concatenate(parts), playlist.segments[first].start
 
     def _window(self, playlist: MediaPlaylist, start: float) -> None:
         first = playlist.index_at(start)

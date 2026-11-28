@@ -2,7 +2,7 @@
 
 export const COMPANION_URL = 'ws://127.0.0.1:8765';
 /** Companion protocol this extension needs (server.py PROTOCOL_VERSION). */
-export const MIN_COMPANION_VERSION = 3;
+export const MIN_COMPANION_VERSION = 4;
 export const OUTDATED_COMPANION =
   'App local desatualizado — clique no ícone CC da bandeja → Sair, e abra o start.bat de novo';
 
@@ -72,8 +72,10 @@ export type CompanionEvent =
   | { type: 'partial'; id: string; start?: number; now?: number; text: string }
   | { type: 'final'; id: string; start: number; end: number; now: number; text: string; words: Word[] }
   | { type: 'translation'; id: string; pt: string }
-  | { type: 'transcript'; episode: string | null; lines: TimedLine[] }
+  /** Line times are playlist time; video time = playlist time - offset (null = not measured yet). */
+  | { type: 'transcript'; episode: string | null; offset: number | null; lines: TimedLine[] }
   | { type: 'lines'; episode: string | null; lines: TimedLine[] }
+  | { type: 'offset'; episode: string | null; offset: number }
   | ({ type: 'lookahead' } & LookaheadInfo)
   | { type: 'language'; lang: string }
   | { type: 'lookup-result'; word: string; sentence: string; pt: string | null }
@@ -116,6 +118,8 @@ export interface CaptionState {
   engine: EngineInfo | null;
   translator: TranslatorInfo | null;
   lookahead: LookaheadInfo | null;
+  /** Playlist vs player clock, once matched (seconds). */
+  offset: number | null;
   /** How many HLS playlists were seen in the tab. */
   streams: number;
   language: string | null;

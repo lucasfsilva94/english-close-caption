@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS coverage (
 );
 CREATE INDEX IF NOT EXISTS coverage_episode ON coverage (episode);
 
+-- Per-episode facts; offset = playlist time - video time (from calibration).
+CREATE TABLE IF NOT EXISTS episodes (
+    episode  TEXT PRIMARY KEY,
+    clock_offset  REAL
+);
+
 -- Words saved by clicking them in a caption.
 CREATE TABLE IF NOT EXISTS vocab (
     id           INTEGER PRIMARY KEY,
@@ -92,6 +98,20 @@ class Store:
     def set_pt(self, row_id: int, pt: str) -> None:
         with self._lock, self._db:
             self._db.execute("UPDATE lines SET pt = ? WHERE id = ?", (pt, row_id))
+
+    # ---- clock offset ----------------------------------------------------
+    def get_offset(self, episode: str) -> float | None:
+        with self._lock:
+            row = self._db.execute("SELECT clock_offset FROM episodes WHERE episode = ?", (episode,)).fetchone()
+        return None if row is None else row["clock_offset"]
+
+    def set_offset(self, episode: str, offset: float) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO episodes (episode, clock_offset) VALUES (?, ?)"
+                " ON CONFLICT(episode) DO UPDATE SET clock_offset = excluded.clock_offset",
+                (episode, offset),
+            )
 
     # ---- lookahead coverage ----------------------------------------------
     def load_coverage(self, episode: str) -> list[tuple[float, float]]:

@@ -1,12 +1,16 @@
 """One captioned tab: live transcription + translation + per-episode cache.
 
-Video time is only known by the overlay (it sits next to the <video>), so the
-flow for a live line is:
+Three clocks are involved:
+  * stream time   seconds of tab audio received (live transcription)
+  * video time    the player's video.currentTime (only the overlay knows it)
+  * playlist time the HLS playlist's own timeline (lookahead)
 
+Stored lines are in playlist time; `offset` (playlist - video) converts. It is
+measured by matching the tab audio against the playlist audio (calibrate.py);
+until then the overlay keeps showing live captions only.
+
+Live line flow:
   final (stream time) ──▶ overlay maps it to video time ──▶ "line-timed" ──▶ stored
-
-Cached lines (already in video time) are sent as a "transcript" so the overlay
-can show them in sync, without waiting for Whisper.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import threading
 import time
 from dataclasses import dataclass
 
+from .calibrate import find_offset, has_detail
 from .lookahead import Lookahead
 from .store import Store
 from .transcriber import Emit, Engine, StreamSession
@@ -24,6 +29,22 @@ from .translator import Translator
 log = logging.getLogger(__name__)
 
 MAX_LIVE = 400  # live lines remembered for timing/translation
+# Delay between a sample being played and it reaching the companion.
+CAPTURE_LATENCY_S = 0.15
+CALIBRATE_CHUNK_S = 12.0
+CALIBRATE_SEARCH_S = 25.0
+CALIBRATE_EVERY_S, RECHECK_EVERY_S = 4.0, 60.0
+MAX_FAILED_MATCHES = 8
+
+
+@dataclass
+class Anchor:
+    """A moment where we know both clocks; valid while playback is continuous."""
+
+    video: float
+    stream: float
+    rate: float
+    since_stream: float  # continuous playback since this stream time
 
 
 @dataclass
@@ -63,27 +84,113 @@ class CaptionSession:
         self._head_at = time.monotonic()
         self._head_playing = False
         self._head_rate = 1.0
+        self._anchor: Anchor | None = None
+        # playlist time - video time; None until measured.
+        self.offset: float | None = store.get_offset(episode) if episode else None
+        self._pending_offset: float | None = None
+        self._failed_matches = 0
+        self._closed = threading.Event()
         self.stream = StreamSession(engine, self._on_stream_event, language=language, gate=self._live_needed)
+        threading.Thread(target=self._calibration_loop, name="calibrate", daemon=True).start()
 
     def close(self) -> None:
+        self._closed.set()
         self.stream.close()
         self._stop_lookahead()
 
-    # ---- playhead + lookahead ------------------------------------------------
+    # ---- clocks ----------------------------------------------------------------
     def set_playhead(self, t: float, playing: bool, rate: float) -> None:
-        self._head, self._head_at, self._head_playing, self._head_rate = t, time.monotonic(), playing, rate or 1.0
+        rate = rate or 1.0
+        self._head, self._head_at, self._head_playing, self._head_rate = t, time.monotonic(), playing, rate
+        s = self.stream.stream_time()
+        anchor = self._anchor
+        if not playing:
+            self._anchor = None
+            return
+        if anchor is not None and abs(anchor.rate - rate) < 1e-3:
+            predicted = anchor.video + (s - anchor.stream) * rate
+            if abs(predicted - t) < 0.4:
+                # Still continuous: refresh the reference, keep the start.
+                self._anchor = Anchor(t, s, rate, anchor.since_stream)
+                return
+        self._anchor = Anchor(t, s, rate, s)
+
+    def _video_at_stream(self, s: float) -> float | None:
+        anchor = self._anchor
+        if anchor is None or s < anchor.since_stream:
+            return None
+        return anchor.video + (s - anchor.stream - CAPTURE_LATENCY_S) * anchor.rate
 
     def playhead(self) -> float:
+        """Video time now (extrapolated from the last report)."""
         if not self._head_playing:
             return self._head
         return self._head + (time.monotonic() - self._head_at) * self._head_rate
 
+    def playlist_playhead(self) -> float:
+        return self.playhead() + (self.offset or 0.0)
+
     def _live_needed(self) -> bool:
         look = self.lookahead
-        if look is None or look.failed:
+        if look is None or look.failed or self.offset is None:
             return True
-        t = self.playhead()
+        t = self.playlist_playhead()
         return not look.covers(max(0.0, t - 8.0), t + 1.0)
+
+    # ---- calibration -------------------------------------------------------------
+    def _calibration_loop(self) -> None:
+        while not self._closed.wait(CALIBRATE_EVERY_S if self.offset is None else RECHECK_EVERY_S):
+            try:
+                self._calibrate_once()
+            except Exception:  # noqa: BLE001
+                log.exception("calibration failed")
+
+    def _calibrate_once(self) -> None:
+        look = self.lookahead
+        if look is None or look.failed or look.playlist is None or not self.episode:
+            return
+        s_end = self.stream.stream_time()
+        s_start = s_end - CALIBRATE_CHUNK_S
+        v_start = self._video_at_stream(s_start)
+        anchor = self._anchor
+        if v_start is None or anchor is None or s_start < anchor.since_stream + 0.5:
+            return  # need 12 s of uninterrupted playback
+        live = self.stream.history(s_start, s_end)
+        if live is None or not has_detail(live):
+            return
+        guess = self.offset or 0.0
+        ref = look.audio_between(v_start + guess - CALIBRATE_SEARCH_S, v_start + guess + CALIBRATE_CHUNK_S + CALIBRATE_SEARCH_S)
+        if ref is None:
+            return
+        match = find_offset(live, v_start, ref[0], ref[1])
+        if match is None:
+            return
+        log.info("calibration: offset %.2f s (score %.2f, margin %.2f)", match.offset, match.score, match.margin)
+
+        if not match.usable:
+            self._failed_matches += 1
+            if self.offset is None and self._failed_matches >= MAX_FAILED_MATCHES:
+                log.warning("calibration: stream audio doesn't match the tab, giving up on lookahead")
+                look.fail("o áudio do stream não bate com o da aba")
+                self._emit(look.status())
+            return
+        self._failed_matches = 0
+
+        if self.offset is not None and abs(match.offset - self.offset) < 0.25:
+            self._pending_offset = None
+            return  # still right
+        # A strong match is enough; otherwise wait for two that agree.
+        confirmed = match.strong or (
+            self._pending_offset is not None and abs(match.offset - self._pending_offset) < 0.15
+        )
+        if not confirmed:
+            self._pending_offset = match.offset
+            return
+        self._pending_offset = None
+        self.offset = round(match.offset, 3)
+        self.store.set_offset(self.episode, self.offset)
+        log.info("calibration: clocks locked, playlist = video %+.2f s", self.offset)
+        self._emit({"type": "offset", "episode": self.episode, "offset": self.offset})
 
     def start_lookahead(self, url: str, headers: dict[str, str], text: str | None = None) -> None:
         if not self.episode or url in self._tried_streams:
@@ -102,7 +209,7 @@ class CaptionSession:
             text=text,
             on_lines=self._on_lookahead_lines,
             on_status=self._emit,
-            playhead=self.playhead,
+            playhead=self.playlist_playhead,
         )
 
     def _stop_lookahead(self) -> None:
@@ -147,7 +254,15 @@ class CaptionSession:
         self._emit({"type": "translation", "id": line_id, "pt": pt})
 
     def line_timed(self, line_id: str, vs: float, ve: float) -> None:
-        """The overlay placed a live line on the video timeline: cache it."""
+        """The overlay placed a live line on the video timeline: cache it (in playlist time)."""
+        if self.offset is None:
+            if self.lookahead is not None and not self.lookahead.failed:
+                return  # clocks not matched yet; the lookahead will cover it anyway
+            # No stream at all for this episode: playlist time = video time.
+            self.offset = 0.0
+            if self.episode:
+                self.store.set_offset(self.episode, 0.0)
+        vs, ve = vs + self.offset, ve + self.offset
         with self._lock:
             line = self._live.get(line_id)
             if line is None or line.timed or not self.episode:
@@ -173,6 +288,9 @@ class CaptionSession:
                 self._tried_streams.clear()
         if changed:
             self._stop_lookahead()
+            self.offset = self.store.get_offset(episode) if episode else None
+            self._pending_offset = None
+            self._failed_matches = 0
             self._emit(self.lookahead_status())
         log.info("episode: %s", episode)
         self.send_transcript()
@@ -180,7 +298,10 @@ class CaptionSession:
     def send_transcript(self) -> None:
         episode = self.episode
         lines = self.store.load_lines(episode) if episode else []
-        self._emit({"type": "transcript", "episode": episode, "lines": lines})
+        if self.offset is None and episode and lines and not self.store.load_coverage(episode):
+            # Only live captions were ever saved here: they are in video time.
+            self.offset = 0.0
+        self._emit({"type": "transcript", "episode": episode, "offset": self.offset, "lines": lines})
         missing = [line for line in lines if not line["pt"]]
         if missing:
             threading.Thread(target=self._fill_translations, args=(missing,), daemon=True).start()

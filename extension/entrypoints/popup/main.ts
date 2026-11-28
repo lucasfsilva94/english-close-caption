@@ -61,14 +61,18 @@ function renderLookahead(s: CaptionState): void {
     case 'starting':
       pill(lookaheadEl, 'iniciando…', 'warn');
       break;
-    case 'running': {
+    case 'running':
+    case 'done': {
       const pct = info.duration ? Math.round((info.done / info.duration) * 100) : 0;
-      pill(lookaheadEl, `${pct}% · ${clock(info.done)} de ${clock(info.duration)}`, 'ok');
+      const progress = info.state === 'done' ? 'episódio completo' : `${pct}% · ${clock(info.done)} de ${clock(info.duration)}`;
+      if (s.offset === null) {
+        pill(lookaheadEl, `sincronizando… (${progress})`, 'warn');
+        lookaheadEl.title = 'Comparando o som da aba com o do stream. Deixe o vídeo tocando uns 15 s.';
+      } else {
+        pill(lookaheadEl, progress, 'ok');
+      }
       break;
     }
-    case 'done':
-      pill(lookaheadEl, 'episódio completo', 'ok');
-      break;
     case 'not-english':
       pill(lookaheadEl, 'áudio não é inglês', 'bad');
       break;
