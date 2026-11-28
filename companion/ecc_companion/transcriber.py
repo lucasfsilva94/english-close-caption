@@ -38,6 +38,7 @@ PARTIAL_INTERVAL_S = 0.6
 MAX_BUFFER_S = 30.0
 PAD_BEFORE_S = 0.25
 PAD_AFTER_S = 0.2
+FALLBACK_TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8)
 # Recent raw audio kept for clock calibration.
 HISTORY_S = 40.0
 # Language vote: how many utterances (each at least MIN_VOTE_S long).
@@ -151,8 +152,13 @@ class Engine:
             )
             return list(segments), info
 
-    def transcribe_window(self, audio: np.ndarray, *, language: str | None, prompt: str | None = None):
-        """Long audio (lookahead): built-in VAD, word timestamps."""
+    def transcribe_window(self, audio: np.ndarray, *, language: str | None):
+        """Long audio (lookahead): built-in VAD, word timestamps.
+
+        No initial prompt: with one, Whisper tends to repeat the previous lines
+        over hard-to-hear speech. Temperature fallback re-decodes a segment
+        that comes out repetitive ("a beast of a beast of…").
+        """
         from faster_whisper.vad import VadOptions
 
         with self._gpu_lock:
@@ -161,12 +167,28 @@ class Engine:
                 language=language,
                 task="transcribe",
                 beam_size=5,
-                temperature=0.0,
+                temperature=FALLBACK_TEMPERATURES,
+                compression_ratio_threshold=2.2,
                 condition_on_previous_text=False,
-                initial_prompt=prompt,
                 word_timestamps=True,
                 vad_filter=True,
-                vad_parameters=VadOptions(min_silence_duration_ms=500, speech_pad_ms=200),
+                vad_parameters=VadOptions(threshold=0.4, min_silence_duration_ms=500, speech_pad_ms=250),
+            )
+            return list(segments), info
+
+    def transcribe_clip(self, audio: np.ndarray, *, language: str | None):
+        """A short stretch with speech that the window pass left uncaptioned."""
+        with self._gpu_lock:
+            segments, info = self._model.transcribe(
+                audio,
+                language=language,
+                task="transcribe",
+                beam_size=5,
+                temperature=FALLBACK_TEMPERATURES,
+                compression_ratio_threshold=2.2,
+                condition_on_previous_text=False,
+                word_timestamps=True,
+                vad_filter=False,
             )
             return list(segments), info
 

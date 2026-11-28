@@ -11,7 +11,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lines (
@@ -35,10 +35,12 @@ CREATE TABLE IF NOT EXISTS coverage (
 );
 CREATE INDEX IF NOT EXISTS coverage_episode ON coverage (episode);
 
--- Per-episode facts; offset = playlist time - video time (from calibration).
+-- Per-episode facts; offset = playlist time - video time (from calibration),
+-- look_version = lookahead recipe the saved transcript was made with.
 CREATE TABLE IF NOT EXISTS episodes (
     episode  TEXT PRIMARY KEY,
-    clock_offset  REAL
+    clock_offset  REAL,
+    look_version  INTEGER NOT NULL DEFAULT 0
 );
 
 -- Words saved by clicking them in a caption.
@@ -81,6 +83,9 @@ class Store:
             for table in ("lines", "coverage", "episodes"):
                 self._db.execute(f"DROP TABLE IF EXISTS {table}")  # noqa: S608 - fixed names
         self._db.executescript(SCHEMA)
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(episodes)")}
+        if "look_version" not in columns:  # v2 -> v3
+            self._db.execute("ALTER TABLE episodes ADD COLUMN look_version INTEGER NOT NULL DEFAULT 0")
         self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._db.commit()
 
@@ -150,6 +155,22 @@ class Store:
                 "INSERT INTO episodes (episode, clock_offset) VALUES (?, ?)"
                 " ON CONFLICT(episode) DO UPDATE SET clock_offset = excluded.clock_offset",
                 (episode, offset),
+            )
+
+    def lookahead_version(self, episode: str) -> int:
+        with self._lock:
+            row = self._db.execute("SELECT look_version FROM episodes WHERE episode = ?", (episode,)).fetchone()
+        return 0 if row is None else int(row["look_version"])
+
+    def reset_lookahead(self, episode: str, version: int) -> None:
+        """Forget an episode's lookahead transcript (made by an older recipe)."""
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM lines WHERE episode = ? AND source = 'look'", (episode,))
+            self._db.execute("DELETE FROM coverage WHERE episode = ?", (episode,))
+            self._db.execute(
+                "INSERT INTO episodes (episode, look_version) VALUES (?, ?)"
+                " ON CONFLICT(episode) DO UPDATE SET look_version = excluded.look_version",
+                (episode, version),
             )
 
     # ---- lookahead coverage ----------------------------------------------

@@ -211,6 +211,8 @@ class CaptionSession:
             on_status=self._emit,
             playhead=self.playlist_playhead,
         )
+        if self.lookahead.was_reset:
+            self.send_transcript()  # the overlay drops the outdated lines
 
     def _stop_lookahead(self) -> None:
         if self.lookahead is not None:
