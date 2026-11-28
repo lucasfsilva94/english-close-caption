@@ -1,0 +1,15 @@
+# Python
+companion/.venv/
+__pycache__/
+*.pyc
+
+# Node / WXT
+extension/node_modules/
+extension/.output/
+extension/.wxt/
+extension/stats.html
+
+# Misc
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+faster-whisper>=1.1
+websockets>=14
+numpy
+pystray
+pillow
+# CUDA 12 runtime libraries used by CTranslate2 (faster-whisper) on the GPU
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*
