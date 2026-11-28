@@ -66,13 +66,17 @@ def _normalise(text: str) -> str:
     return " ".join(_NORMALISE.sub(" ", text.lower()).split())
 
 
+def normalise(text: str) -> str:
+    return _normalise(text)
+
+
 def _is_hallucination(text: str) -> bool:
     norm = _normalise(text)
     if not norm:
         return True
     if norm in HALLUCINATIONS:
         return True
-    if norm.startswith(("subtitles by", "subtitled by", "captions by", "transcribed by")):
+    if norm.startswith(("subtitles by", "subtitled by", "captions by", "transcribed by", "transcription by")):
         return True
     return False
 
@@ -151,6 +155,14 @@ class Engine:
                 without_timestamps=not final,
             )
             return list(segments), info
+
+    def language_probs(self, audio: np.ndarray, *, vad: bool = True) -> dict[str, float]:
+        """Spoken-language probabilities of a stretch (its speech only, with `vad`)."""
+        with self._gpu_lock:
+            _, _, probs = self._model.detect_language(
+                audio, vad_filter=vad, language_detection_segments=2 if vad else 1
+            )
+        return dict(probs)
 
     def transcribe_window(self, audio: np.ndarray, *, language: str | None):
         """Long audio (lookahead): built-in VAD, word timestamps.

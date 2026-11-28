@@ -21,16 +21,29 @@ import numpy as np
 
 from .hls import SR, HlsClient, HlsError, MediaPlaylist, decode_audio
 from .store import Store
-from .transcriber import Engine, is_hallucination
+from .transcriber import Engine, is_hallucination, normalise
 
 log = logging.getLogger(__name__)
 
 # Bump when the transcription recipe improves: saved episodes get redone.
-LOOKAHEAD_VERSION = 2
+LOOKAHEAD_VERSION = 3
 WINDOW_S = 45.0
 TAIL_S = 4.0  # redo the last seconds of a window in the next one
 MERGE_GAP_S = 0.3
 JUMP_MARGIN_S = 20.0  # playhead this far from the work area = user seeked
+# Second pass over stretches left without captions: short clips, kept only
+# when they sound like the episode's language and decode confidently.
+GAP_MIN_S, CLIP_S, CLIP_STEP_S = 1.2, 10.0, 7.0
+OTHER_LANG_MAX_P = 0.5  # a clip that is clearly another language (a song) is skipped
+SILENT_DBFS = -45.0  # a blind clip this quiet has nothing to say
+# What Whisper says over silence or noise when it has nothing to transcribe.
+STOCK_PHRASES = (
+    "we ll be right back", "i ll be right back", "be right back", "see you next time",
+    "we ll see you next time", "see you in the next", "thanks for listening",
+)
+# Bare grunts: in a clip of fight noise they are usually just that, noise.
+INTERJECTIONS = {"hmm", "hm", "mm", "huh", "uh", "um", "ah", "oh", "eh", "ha", "oop"}
+CLIP_MIN_LOGPROB = -0.8
 
 
 SENTENCE_END = (".", "?", "!", "…", '."', '?"', '!"')
@@ -88,6 +101,7 @@ class Lookahead:
         on_lines: Callable[[list[dict]], None],
         on_status: Callable[[dict], None],
         playhead: Callable[[], float],  # in playlist time
+        language_hint: Callable[[], str | None] = lambda: None,  # decided by live captions
     ) -> None:
         self.engine = engine
         self.store = store
@@ -98,6 +112,7 @@ class Lookahead:
         self.on_lines = on_lines
         self.on_status = on_status
         self.playhead = playhead
+        self.language_hint = language_hint
 
         self.state = "starting"
         self.message: str | None = None
@@ -153,12 +168,19 @@ class Lookahead:
 
     def _run(self) -> None:
         self.engine.ready.wait()
+        target = self.language_hint() or "en"
+        if target != "en":
+            self._set("not-english", target)
+            return
         try:
-            playlist = self.client.load(self.url, text=self.text)
+            playlist = self._pick_track(target)
         except (HlsError, ValueError) as exc:
             log.warning("lookahead: %s", exc)
             self._set("error", str(exc))
             return
+        if playlist is None:
+            return  # no track in the tab's language
+        self.language = target
         self.duration = playlist.duration
         self.playlist = playlist
         log.info("lookahead: %d segments, %.0f s (%s)", len(playlist.segments), self.duration, self.url[:80])
@@ -181,6 +203,47 @@ class Lookahead:
                 return
             if self.state == "not-english":
                 return
+
+    def _pick_track(self, target: str) -> MediaPlaylist | None:
+        """The audio track spoken in `target`: streams often carry the dub and
+        the original side by side, and labels can't be trusted, so listen."""
+        tracks = self.client.tracks(self.url, self.text, target)
+        best: tuple[float, MediaPlaylist, str] | None = None
+        for url, text, label in tracks:
+            if self._stop.is_set():
+                return None
+            try:
+                playlist = self.client.load_media(url, text)
+                sample = self._speech_sample(playlist)
+            except HlsError as exc:
+                log.warning("lookahead: track %s unreadable: %s", label, exc)
+                continue
+            probs = self.engine.language_probs(sample) if sample is not None else {}
+            p = probs.get(target, 0.0) if probs else 0.5
+            heard = max(probs, key=probs.get) if probs else "?"
+            log.info("lookahead: track %r sounds %s (%s %.2f)", label, heard, target, p)
+            if best is None or p > best[0]:
+                best = (p, playlist, heard)
+            if p >= 0.8:
+                break
+        if best is None:
+            raise HlsError("nenhuma faixa de áudio do stream pôde ser lida")
+        if best[0] < 0.3:
+            log.warning("lookahead: no %s track (best sounds %s), live captions only", target, best[2])
+            self.fail(f"o áudio do stream está em outro idioma ({best[2]})")
+            self.on_status(self.status())
+            return None
+        return best[1]
+
+    def _speech_sample(self, playlist: MediaPlaylist) -> np.ndarray | None:
+        """~40 s from where the user is (past the opening song otherwise)."""
+        t = self.playhead()
+        if t < 5.0:
+            t = 150.0
+        t = max(0.0, min(t, playlist.duration - 40.0))
+        first, last = playlist.index_at(t), playlist.index_at(min(playlist.duration - 0.01, t + 40.0))
+        parts = [decode_audio(self.client.segment_bytes(playlist.segments[i])) for i in range(first, last + 1)]
+        return np.concatenate(parts) if parts else None
 
     def _uncovered_from(self, t: float) -> float | None:
         with self._lock:
@@ -226,12 +289,19 @@ class Lookahead:
         return np.concatenate(parts), playlist.segments[first].start
 
     @staticmethod
-    def _lines_from(segments, offset: float) -> list[tuple[float, float, str, list[dict]]]:
+    def _lines_from(segments, offset: float, *, strict: bool = False) -> list[tuple[float, float, str, list[dict]]]:
         out: list[tuple[float, float, str, list[dict]]] = []
+        texts = [seg.text.strip().lower() for seg in segments]
         for seg in segments:
             if is_hallucination(seg.text.strip()):
                 continue
             if seg.no_speech_prob > 0.6 and seg.avg_logprob < -1.0:
+                continue
+            if strict and (seg.avg_logprob < CLIP_MIN_LOGPROB or seg.no_speech_prob > 0.5):
+                continue  # a clip of noise or music: only confident speech
+            if strict and texts.count(seg.text.strip().lower()) >= 3:
+                continue  # the same words looping ("Hmm? Hmm? Hmm?")
+            if strict and (normalise(seg.text) in STOCK_PHRASES or normalise(seg.text) in INTERJECTIONS):
                 continue
             if seg.compression_ratio > 2.4:
                 continue  # still repetitive after the temperature fallback
@@ -275,6 +345,66 @@ class Lookahead:
                 gaps.append((s, e))
         return gaps
 
+    @staticmethod
+    def _uncaptioned(lines: list[tuple], start: float, end: float) -> list[tuple[float, float]]:
+        """Stretches of [start, end] that no caption line covers.
+
+        Not just where a voice detector hears speech: shouting over aura and
+        music often doesn't register as speech at all.
+        """
+        gaps: list[tuple[float, float]] = []
+        t = start
+        for vs, ve, *_ in sorted(lines, key=lambda l: l[0]):
+            if vs - 0.3 > t:
+                gaps.append((t, min(vs - 0.3, end)))
+            t = max(t, ve + 0.3)
+        if t < end:
+            gaps.append((t, end))
+        return [(s, e) for s, e in gaps if e - s >= GAP_MIN_S]
+
+    @staticmethod
+    def _clips(start: float, end: float) -> list[tuple[float, float]]:
+        if end - start <= CLIP_S:
+            return [(start, end)]
+        out, t = [], start
+        while t < end:
+            out.append((t, min(t + CLIP_S, end)))
+            if t + CLIP_S >= end:
+                break
+            t += CLIP_STEP_S
+        return out
+
+    def _clip_pass(
+        self, audio: np.ndarray, win_start: float, c_start: float, c_end: float, start: float, candidates: list, *, strict: bool
+    ) -> None:
+        a = int(max(0.0, c_start - win_start - 0.3) * SR)
+        b = int(min(len(audio) / SR, c_end - win_start + 0.3) * SR)
+        if b - a < int(0.5 * SR):
+            return
+        clip, clip_start = audio[a:b], win_start + a / SR
+        target = self.language or "en"
+        if strict:
+            if 10 * np.log10(float(np.mean(clip.astype(np.float64) ** 2)) + 1e-12) < SILENT_DBFS:
+                return
+            probs = self.engine.language_probs(clip, vad=False)
+            top = max(probs, key=probs.get) if probs else target
+            if top != target and probs[top] > OTHER_LANG_MAX_P:
+                log.info("lookahead: clip %.1f–%.1f s sounds %s (%.2f), skipped", c_start, c_end, top, probs[top])
+                return  # a song or speech in another language
+        clip_segments, _ = self.engine.transcribe_clip(clip, language=self.language)
+        extra = [
+            c
+            for c in self._lines_from(clip_segments, clip_start, strict=strict)
+            if not self._overlaps_any(c, candidates) and c[1] > start + 0.1
+        ]
+        if clip_segments:
+            raw = [f"{s.text.strip()} (ns {s.no_speech_prob:.2f}, lp {s.avg_logprob:.2f})" for s in clip_segments]
+            log.info(
+                "lookahead: second pass%s %.1f–%.1f s heard %r, kept %r",
+                " (strict)" if strict else "", c_start, c_end, raw, [c[2] for c in extra],
+            )
+        candidates.extend(extra)
+
     def _window(self, playlist: MediaPlaylist, start: float) -> None:
         first = playlist.index_at(start)
         win_start = playlist.segments[first].start
@@ -296,29 +426,24 @@ class Lookahead:
         win_end = playlist.segments[i - 1].end
         is_last = i >= len(playlist.segments)
 
-        segments, info = self.engine.transcribe_window(audio, language=self.language)
-        if self.language is None:
-            if info.language != "en" and info.language_probability > 0.5 and segments:
-                log.info("lookahead: audio is %s, stopping", info.language)
-                self._set("not-english", info.language)
-                return
-            self.language = "en"
+        segments, _ = self.engine.transcribe_window(audio, language=self.language)
 
         # Caption-sized lines, in playlist time.
         candidates = self._lines_from(segments, win_start)
-        # Second pass: speech the window pass left without a caption (shouting
-        # over music and effects, mostly) is transcribed again on its own.
+        # Second pass: what the window pass left without a caption (shouting
+        # over music and effects, mostly) is transcribed again in short clips,
+        # where Whisper hears much better. First where a voice detector hears
+        # speech, then, more strictly, everywhere else (it misses shouts).
         bound = win_end if is_last else win_end - TAIL_S  # the tail is redone next window anyway
-        gaps = [g for g in self._uncaptioned_speech(audio, candidates, win_start) if g[1] > start + 0.1 and g[0] < bound]
-        for g_start, g_end in gaps:
-            a = int(max(0.0, g_start - win_start - 0.3) * SR)
-            b = int(min(len(audio) / SR, g_end - win_start + 0.3) * SR)
-            clip_start = win_start + a / SR
-            clip_segments, _ = self.engine.transcribe_clip(audio[a:b], language=self.language)
-            extra = [c for c in self._lines_from(clip_segments, clip_start) if not self._overlaps_any(c, candidates)]
-            raw = [f"{s.text.strip()} (ns {s.no_speech_prob:.2f}, lp {s.avg_logprob:.2f}, cr {s.compression_ratio:.1f})" for s in clip_segments]
-            log.info("lookahead: second pass %.1f–%.1f s heard %r, kept %r", g_start, g_end, raw, [c[2] for c in extra])
-            candidates.extend(extra)
+        lo = max(win_start, start - 0.3)
+        spans = [(g, False) for g in self._uncaptioned_speech(audio, candidates, win_start) if g[1] > lo and g[0] < bound]
+        for (g_start, g_end), strict in spans:
+            self._clip_pass(audio, win_start, g_start, g_end, start, candidates, strict=strict)
+        for g_start, g_end in self._uncaptioned(candidates, lo, bound):
+            for c_start, c_end in self._clips(g_start, g_end):
+                if self._stop.is_set():
+                    return
+                self._clip_pass(audio, win_start, c_start, c_end, start, candidates, strict=True)
         candidates.sort(key=lambda c: c[0])
 
         commit_until = win_end if is_last else win_end - TAIL_S
@@ -326,6 +451,14 @@ class Lookahead:
         for vs, ve, text, words in candidates:
             if ve <= start + 0.1:
                 continue  # committed by the previous window
+            if vs < start - 0.1:
+                # Straddles the previous window's end: its first words were
+                # already committed there, keep only the rest.
+                words = [w for w in words if w["s"] >= start - 0.1]
+                text = " ".join(w["w"] for w in words)
+                if not words or (len(words) == 1 and not text.endswith(SENTENCE_END + (",",))):
+                    continue
+                vs = words[0]["s"]
             if ve > commit_until:
                 # Unfinished at the window's tail: redo it next time.
                 commit_until = min(commit_until, vs)

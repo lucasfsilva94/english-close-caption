@@ -93,6 +93,7 @@ Depois de mudar o código: `npm run build` e clique em ↻ na extensão.
 | **A** | pausa automática no fim de cada frase; **Espaço** continua |
 | **C** | esconder / mostrar a legenda |
 | clique numa palavra | pausa, mostra a tradução da palavra naquela frase e permite **salvar** no vocabulário |
+| **D** | faltou legenda? salva os últimos ~45 s (áudio, legendas e log) em `companion\debug` para análise |
 
 As últimas palavras salvas aparecem no popup.
 

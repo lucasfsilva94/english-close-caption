@@ -26,6 +26,11 @@ TIMEOUT_S = 20
 SR = 16000
 # Headers worth replaying; everything else is left to urllib.
 FORWARD_HEADERS = {"referer", "origin", "user-agent", "cookie", "accept-language"}
+# How audio renditions tend to be labelled (LANGUAGE / NAME attributes).
+LANGUAGE_WORDS = {
+    "en": ("en", "eng", "english", "dub", "ingl"),
+    "ja": ("ja", "jp", "jpn", "japan", "sub", "japon"),
+}
 
 
 class HlsError(Exception):
@@ -130,7 +135,53 @@ class HlsClient:
         if not text.lstrip().startswith("#EXTM3U"):
             raise HlsError("não é uma playlist HLS")
         if "#EXT-X-STREAM-INF" in text or ("#EXT-X-MEDIA:" in text and "#EXTINF" not in text):
-            return self.load(self._pick_variant(url, text))
+            first_url, _, _ = self.tracks(url, text)[0]
+            return self.load(first_url)
+        playlist = self._parse_media(url, text)
+        if not playlist.segments:
+            raise HlsError("playlist sem segmentos")
+        return playlist
+
+    def tracks(self, url: str, text: str | None = None, language: str = "en") -> list[tuple[str, str | None, str]]:
+        """Media playlists that may carry the episode's audio, likeliest first.
+
+        Returns (url, text, label); text is set only for an in-memory media
+        playlist. A master playlist can list several audio renditions (dub and
+        original): the one labelled `language` comes first, then the default.
+        """
+        if text is None:
+            text = self.get(url).decode("utf-8-sig", errors="replace")
+        if not text.lstrip().startswith("#EXTM3U"):
+            raise HlsError("não é uma playlist HLS")
+        if not ("#EXT-X-STREAM-INF" in text or ("#EXT-X-MEDIA:" in text and "#EXTINF" not in text)):
+            return [(url, text, "única")]
+        words = LANGUAGE_WORDS.get(language, (language,))
+        renditions: list[tuple[int, str, str]] = []
+        for line in text.splitlines():
+            if line.startswith("#EXT-X-MEDIA:"):
+                a = _attrs(line)
+                if a.get("TYPE") != "AUDIO" or not a.get("URI"):
+                    continue
+                label = " ".join(v for v in (a.get("LANGUAGE"), a.get("NAME")) if v) or "?"
+                tokens = re.split(r"[^a-z]+", label.lower())
+                named = any(t == w or (len(w) > 3 and t.startswith(w)) for t in tokens for w in words)
+                rank = 0 if named else 1 if a.get("DEFAULT", "").upper() == "YES" else 2
+                renditions.append((rank, urljoin(url, a["URI"]), label))
+        out: list[tuple[str, str | None, str]] = [(u, None, label) for _, u, label in sorted(renditions, key=lambda r: r[0])]
+        try:
+            # Muxed audio in the cheapest video variant, as a last resort.
+            out.append((self._pick_variant(url, text), None, "vídeo"))
+        except HlsError:
+            pass
+        if not out:
+            raise HlsError("playlist master sem variantes")
+        return out
+
+    def load_media(self, url: str, text: str | None = None) -> MediaPlaylist:
+        if text is None:
+            text = self.get(url).decode("utf-8-sig", errors="replace")
+        if "#EXT-X-STREAM-INF" in text:
+            return self.load(url, text)
         playlist = self._parse_media(url, text)
         if not playlist.segments:
             raise HlsError("playlist sem segmentos")
@@ -139,12 +190,6 @@ class HlsClient:
     @staticmethod
     def _pick_variant(base: str, text: str) -> str:
         lines = text.splitlines()
-        # A separate audio rendition is the cheapest thing to download.
-        for line in lines:
-            if line.startswith("#EXT-X-MEDIA:"):
-                a = _attrs(line)
-                if a.get("TYPE") == "AUDIO" and a.get("URI"):
-                    return urljoin(base, a["URI"])
         variants: list[tuple[int, str]] = []
         for i, line in enumerate(lines):
             if line.startswith("#EXT-X-STREAM-INF"):

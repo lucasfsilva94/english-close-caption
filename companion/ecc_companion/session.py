@@ -107,6 +107,7 @@ class CaptionSession:
         self.offset: float | None = store.get_offset(episode) if episode else None
         self._pending_offset: float | None = None
         self._failed_matches = 0
+        self._saved_coverage: list[tuple[float, float]] = store.load_coverage(episode) if episode else []
         self._closed = threading.Event()
         self.stream = StreamSession(engine, self._on_stream_event, language=language, gate=self._live_needed)
         threading.Thread(target=self._calibration_loop, name="calibrate", daemon=True).start()
@@ -149,11 +150,15 @@ class CaptionSession:
         return self.playhead() + (self.offset or 0.0)
 
     def _live_needed(self) -> bool:
-        look = self.lookahead
-        if look is None or look.failed or self.offset is None:
+        if self.offset is None:
             return True
         t = self.playlist_playhead()
-        return not look.covers(max(0.0, t - 8.0), t + 1.0)
+        start, end = max(0.0, t - 8.0), t + 1.0
+        look = self.lookahead
+        if look is None:
+            # Before the stream is found again (page reload): the saved transcript.
+            return not any(s <= start + 0.05 and end <= e + 0.05 for s, e in self._saved_coverage)
+        return look.failed or not look.covers(start, end)
 
     # ---- calibration -------------------------------------------------------------
     def _calibration_loop(self) -> None:
@@ -228,6 +233,7 @@ class CaptionSession:
             on_lines=self._on_lookahead_lines,
             on_status=self._emit,
             playhead=self.playlist_playhead,
+            language_hint=lambda: self.stream.language,
         )
         if self.lookahead.was_reset:
             self.send_transcript()  # the overlay drops the outdated lines
@@ -350,6 +356,7 @@ class CaptionSession:
         if changed:
             self._stop_lookahead()
             self.offset = self.store.get_offset(episode) if episode else None
+            self._saved_coverage = self.store.load_coverage(episode) if episode else []
             self._pending_offset = None
             self._failed_matches = 0
             self._emit(self.lookahead_status())

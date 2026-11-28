@@ -126,12 +126,13 @@ class Store:
     ) -> int:
         with self._lock, self._db:
             # A line re-captured over the same span replaces the old one; a
-            # lookahead line also replaces any live line it touches.
+            # lookahead line also replaces any live line it touches. A live line
+            # never replaces a lookahead one (those are the better transcript).
             self._db.execute(
                 "DELETE FROM lines WHERE episode = ? AND vs < ? AND ve > ? AND ("
-                " (MIN(ve, ?) - MAX(vs, ?)) > 0.5 * (? - ?)"
+                " ((MIN(ve, ?) - MAX(vs, ?)) > 0.5 * (? - ?) AND (? = 'look' OR source = 'live'))"
                 " OR (? = 'look' AND source = 'live' AND (MIN(ve, ?) - MAX(vs, ?)) > 0.3))",
-                (episode, ve, vs, ve, vs, ve, vs, source, ve, vs),
+                (episode, ve, vs, ve, vs, ve, vs, source, source, ve, vs),
             )
             cur = self._db.execute(
                 "INSERT INTO lines (episode, vs, ve, en, pt, words, created, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
