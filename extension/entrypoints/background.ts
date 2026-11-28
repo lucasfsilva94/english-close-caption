@@ -3,6 +3,8 @@
  * document and the caption overlay in the captioned tab.
  */
 import {
+  MIN_COMPANION_VERSION,
+  OUTDATED_COMPANION,
   episodeKey,
   type CaptionState,
   type CompanionRequest,
@@ -215,6 +217,7 @@ export default defineBackground(() => {
   function onOffscreen(msg: OffscreenReport): void {
     switch (msg.type) {
       case 'connection':
+        // (A fresh hello right after 'open' sets the outdated-app error again if needed.)
         setState({ connection: msg.state, ...(msg.state === 'open' ? { error: null } : {}) });
         if (msg.state === 'open' && state.tabId !== null) {
           // Playlists the player loaded before captions were switched on.
@@ -227,7 +230,8 @@ export default defineBackground(() => {
         if (ev.type === 'hello') {
           setState({
             engine: { state: ev.state, model: ev.model, device: ev.device, warning: ev.warning },
-            translator: ev.translator,
+            translator: ev.translator ?? null,
+            ...((ev.version ?? 0) < MIN_COMPANION_VERSION ? { error: OUTDATED_COMPANION } : {}),
           });
         } else if (ev.type === 'status') {
           setState({ engine: { state: ev.state, model: ev.model, device: ev.device, warning: ev.warning } });

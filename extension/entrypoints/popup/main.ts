@@ -1,6 +1,8 @@
 import {
   COMPANION_URL,
   DEFAULT_SETTINGS,
+  MIN_COMPANION_VERSION,
+  OUTDATED_COMPANION,
   loadSettings,
   saveSettings,
   type CaptionState,
@@ -109,13 +111,16 @@ function probeCompanion(): void {
   socket.onmessage = (e) => {
     const ev = JSON.parse(e.data as string) as CompanionEvent;
     if (ev.type === 'hello') {
-      if (ev.state === 'ready') pill(companionEl, `pronto · ${ev.device.toUpperCase()}`, 'ok');
+      if ((ev.version ?? 0) < MIN_COMPANION_VERSION) {
+        pill(companionEl, 'desatualizado', 'bad');
+        showMessage(OUTDATED_COMPANION);
+      } else if (ev.state === 'ready') pill(companionEl, `pronto · ${ev.device.toUpperCase()}`, 'ok');
       else if (ev.state === 'loading') pill(companionEl, 'carregando modelo…', 'warn');
       else pill(companionEl, 'erro', 'bad');
       renderTranslator(ev.translator);
       waiting = 1;
       socket.send(JSON.stringify({ type: 'vocab-list', limit: 6 }));
-      if (ev.translator.state !== 'missing-key') {
+      if (ev.translator && ev.translator.state !== 'missing-key') {
         waiting++;
         socket.send(JSON.stringify({ type: 'usage' }));
       }
