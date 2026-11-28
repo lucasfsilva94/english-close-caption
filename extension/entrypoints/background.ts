@@ -49,6 +49,7 @@ export default defineBackground(() => {
   // remember it with the headers it was sent with (Referer, Cookie…), so the
   // companion can read the audio ahead of the player the same way.
   const tabEpisode = new Map<number, string | null>();
+  const recentRequests = new Map<number, Map<string, Record<string, string>>>();
   const pendingHeaders = new Map<string, { url: string; tabId: number; headers: Record<string, string> }>();
 
   chrome.webRequest.onSendHeaders.addListener(
@@ -60,6 +61,13 @@ export default defineBackground(() => {
       }
       pendingHeaders.set(details.requestId, { url: details.url, tabId: details.tabId, headers });
       if (pendingHeaders.size > 300) pendingHeaders.delete(pendingHeaders.keys().next().value!);
+      // Remembered per tab so a playlist spotted by the page hook can be
+      // matched to a request the tab really made (and get its headers).
+      const recent = recentRequests.get(details.tabId) ?? new Map<string, Record<string, string>>();
+      recent.delete(details.url);
+      recent.set(details.url, headers);
+      if (recent.size > 400) recent.delete(recent.keys().next().value!);
+      recentRequests.set(details.tabId, recent);
     },
     { urls: ['<all_urls>'], types: ['xmlhttprequest', 'media', 'other'] },
     ['requestHeaders', 'extraHeaders'],
@@ -69,14 +77,60 @@ export default defineBackground(() => {
     (details): undefined => {
       const sent = pendingHeaders.get(details.requestId);
       pendingHeaders.delete(details.requestId);
-      if (!sent || details.statusCode >= 400) return;
+      if (!sent) return;
       const type = details.responseHeaders?.find((h) => h.name.toLowerCase() === 'content-type')?.value ?? '';
+      noteForDiagnostics(sent.tabId, `${details.statusCode} ${details.type} ${type.split(';')[0]} ${details.url.slice(0, 160)}`);
+      if (details.statusCode >= 400) return;
       if (!isPlaylistUrl(details.url) && !/mpegurl/i.test(type)) return;
       void loaded.then(() => addStream(sent.tabId, { url: details.url, headers: sent.headers }));
     },
     { urls: ['<all_urls>'], types: ['xmlhttprequest', 'media', 'other'] },
     ['responseHeaders'],
   );
+
+  function onPlaylistSeen(tabId: number, msg: Extract<OverlayRequest, { type: 'playlist-seen' }>): void {
+    if (msg.url) {
+      const headers = recentRequests.get(tabId)?.get(msg.url);
+      // Only URLs this tab actually requested: a page can't point us elsewhere.
+      if (headers) addStream(tabId, { url: msg.url, headers });
+      return;
+    }
+    if (msg.text) {
+      let origin = '';
+      try {
+        origin = new URL(msg.frameUrl).origin;
+      } catch {
+        return;
+      }
+      // Playlist built in memory by the player: its segment URLs are absolute.
+      let hash = 0;
+      for (let i = 0; i < msg.text.length; i++) hash = (hash * 31 + msg.text.charCodeAt(i)) | 0;
+      addStream(tabId, {
+        url: `${msg.frameUrl.split('#')[0]}#ecc-playlist-${(hash >>> 0).toString(16)}`,
+        headers: { Referer: msg.frameUrl, Origin: origin, 'User-Agent': navigator.userAgent },
+        text: msg.text,
+      });
+    }
+  }
+
+  // ---- diagnostics: what the captured tab loaded, when no stream turns up -----
+  const diagnostics = new Map<number, string[]>();
+  let diagnosticTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function noteForDiagnostics(tabId: number, line: string): void {
+    const list = diagnostics.get(tabId) ?? [];
+    list.push(line);
+    if (list.length > 60) list.shift();
+    diagnostics.set(tabId, list);
+  }
+
+  function scheduleDiagnostics(): void {
+    clearTimeout(diagnosticTimer);
+    diagnosticTimer = setTimeout(() => {
+      if (state.tabId === null || state.connection !== 'open' || state.streams > 0) return;
+      sendToCompanion({ type: 'diagnostic', requests: diagnostics.get(state.tabId) ?? [] });
+    }, 25_000);
+  }
 
   function addStream(tabId: number, candidate: StreamCandidate): void {
     const list = streamsByTab[tabId] ?? [];
@@ -165,6 +219,7 @@ export default defineBackground(() => {
         if (msg.state === 'open' && state.tabId !== null) {
           // Playlists the player loaded before captions were switched on.
           for (const candidate of streamsByTab[state.tabId] ?? []) sendToCompanion({ type: 'stream', ...candidate });
+          scheduleDiagnostics();
         }
         break;
       case 'companion': {
@@ -217,6 +272,11 @@ export default defineBackground(() => {
             // A frame (re)loaded inside the captioned tab: tell it the state.
             sendResponse(fromCaptionedTab ? state : null);
             break;
+          case 'playlist-seen':
+            // From any tab: the player may load before captions are switched on.
+            if (sender.tab?.id != null) onPlaylistSeen(sender.tab.id, msg);
+            sendResponse({ ok: true });
+            break;
           case 'hotkey':
             if (fromCaptionedTab) toTab(state.tabId!, { type: 'hotkey', action: msg.action });
             sendResponse({ ok: fromCaptionedTab });
@@ -247,7 +307,10 @@ export default defineBackground(() => {
       // same episode keep them.
       const previous = tabEpisode.get(tabId);
       tabEpisode.set(tabId, episode);
-      if (previous !== undefined && previous !== episode) clearStreams(tabId);
+      if (previous !== undefined && previous !== episode) {
+        clearStreams(tabId);
+        diagnostics.delete(tabId);
+      }
       if (tabId !== state.tabId) return;
       if (episode === state.episode) return;
       setState({ episode, streams: 0, lookahead: null });
@@ -258,6 +321,8 @@ export default defineBackground(() => {
   chrome.tabs.onRemoved.addListener((tabId) => {
     void loaded.then(() => {
       clearStreams(tabId);
+      recentRequests.delete(tabId);
+      diagnostics.delete(tabId);
       if (tabId === state.tabId) void stop();
     });
   });

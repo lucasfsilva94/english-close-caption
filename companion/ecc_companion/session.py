@@ -85,7 +85,7 @@ class CaptionSession:
         t = self.playhead()
         return not look.covers(max(0.0, t - 8.0), t + 1.0)
 
-    def start_lookahead(self, url: str, headers: dict[str, str]) -> None:
+    def start_lookahead(self, url: str, headers: dict[str, str], text: str | None = None) -> None:
         if not self.episode or url in self._tried_streams:
             return
         if self.lookahead is not None and not self.lookahead.failed:
@@ -99,6 +99,7 @@ class CaptionSession:
             self.episode,
             url,
             headers,
+            text=text,
             on_lines=self._on_lookahead_lines,
             on_status=self._emit,
             playhead=self.playhead,

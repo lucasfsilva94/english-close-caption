@@ -8,13 +8,15 @@ Cookie...), which the extension captured from the player's own request.
 from __future__ import annotations
 
 import io
+import ipaddress
 import logging
+import os
 import re
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import numpy as np
 
@@ -68,6 +70,24 @@ class MediaPlaylist:
         return len(self.segments) - 1 if t >= self.duration else 0
 
 
+def _check_public(url: str) -> None:
+    """Stream URLs come from web pages: never let them point at this machine or the LAN."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise HlsError(f"esquema não permitido: {parts.scheme}")
+    if os.environ.get("ECC_ALLOW_PRIVATE") == "1":  # local tests
+        return
+    host = (parts.hostname or "").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        raise HlsError("endereço local não permitido")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return  # a name: fine
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
+        raise HlsError("endereço local não permitido")
+
+
 _ATTR = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
 
 
@@ -82,6 +102,7 @@ class HlsClient:
 
     # ---- HTTP ----------------------------------------------------------------
     def get(self, url: str) -> bytes:
+        _check_public(url)
         req = urllib.request.Request(url, headers=self.headers)
         last: Exception | None = None
         for attempt in range(3):
@@ -98,9 +119,14 @@ class HlsClient:
         raise HlsError(f"falha ao baixar {url[:80]}…: {last}")
 
     # ---- playlists -------------------------------------------------------------
-    def load(self, url: str) -> MediaPlaylist:
-        """Loads a master or media playlist and returns the media playlist to read."""
-        text = self.get(url).decode("utf-8", errors="replace")
+    def load(self, url: str, text: str | None = None) -> MediaPlaylist:
+        """Loads a master or media playlist and returns the media playlist to read.
+
+        `text` is the playlist itself when the page built it in memory; `url`
+        is then only the base for relative links.
+        """
+        if text is None:
+            text = self.get(url).decode("utf-8-sig", errors="replace")
         if not text.lstrip().startswith("#EXTM3U"):
             raise HlsError("não é uma playlist HLS")
         if "#EXT-X-STREAM-INF" in text or ("#EXT-X-MEDIA:" in text and "#EXTINF" not in text):

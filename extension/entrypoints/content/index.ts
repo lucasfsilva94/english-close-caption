@@ -94,6 +94,17 @@ export default defineContentScript({
       else if (msg.type === 'hotkey' && active()) overlay?.hotkey(msg.action);
     });
 
+    // ---- playlists spotted by the page-world hook (hls-hook.content.ts) -------
+    window.addEventListener('message', (e) => {
+      if (e.source !== window || typeof e.data !== 'object' || !e.data) return;
+      const data = e.data as { __englishCC?: string; url?: unknown; text?: unknown };
+      if (data.__englishCC === 'playlist' && typeof data.url === 'string') {
+        void request({ type: 'playlist-seen', url: data.url, frameUrl: location.href });
+      } else if (data.__englishCC === 'playlist-text' && typeof data.text === 'string') {
+        void request({ type: 'playlist-seen', text: data.text, frameUrl: location.href });
+      }
+    });
+
     // ---- settings + hotkeys ---------------------------------------------------
     void loadSettings().then((s) => {
       settings = s;

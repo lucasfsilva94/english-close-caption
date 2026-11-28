@@ -108,5 +108,6 @@ Para ver os logs ao vivo, use `companion\start-console.bat`. Os logs também fic
 | Ícone da bandeja não aparece | Rode `start-console.bat` e veja o erro no console. |
 | Legenda não aparece, mas o status diz "ligada" | O player pode ter sido recriado; pause/play ou recarregue a página. |
 | "Português indisponível" | Veja a linha DeepL no popup: sem chave, chave inválida ou cota esgotada. |
-| "Sem atraso: stream não encontrado" | Recarregue a página com a legenda ligada e dê play (o player precisa pedir a playlist de novo). |
+| "Sem atraso: stream não encontrado" | Recarregue a página (F5) e dê play: a extensão só vê a playlist quando o player a pede. Depois de ~25 s sem stream, o log lista o que a aba carregou (linhas `no HLS playlist found`). |
+| Karaokê não aparece | Ele só funciona no modo sem atraso (ou ao rever um trecho): no modo ao vivo a frase chega depois de falada. |
 | "Sem atraso: falhou" | Passe o mouse na linha para ver o motivo; o modo ao vivo continua funcionando. Detalhes no log. |

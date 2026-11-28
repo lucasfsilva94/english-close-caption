@@ -82,6 +82,7 @@ class Lookahead:
         url: str,
         headers: dict[str, str],
         *,
+        text: str | None = None,
         on_lines: Callable[[list[dict]], None],
         on_status: Callable[[dict], None],
         playhead: Callable[[], float],
@@ -90,6 +91,7 @@ class Lookahead:
         self.store = store
         self.episode = episode
         self.url = url
+        self.text = text
         self.client = HlsClient(headers)
         self.on_lines = on_lines
         self.on_status = on_status
@@ -141,7 +143,7 @@ class Lookahead:
     def _run(self) -> None:
         self.engine.ready.wait()
         try:
-            playlist = self.client.load(self.url)
+            playlist = self.client.load(self.url, text=self.text)
         except (HlsError, ValueError) as exc:
             log.warning("lookahead: %s", exc)
             self._set("error", str(exc))

@@ -57,6 +57,8 @@ export interface VocabItem {
 export interface StreamCandidate {
   url: string;
   headers: Record<string, string>;
+  /** Playlist content, when the page built it in memory (blob: URL). */
+  text?: string;
 }
 
 export type CompanionEvent =
@@ -84,6 +86,7 @@ export type CompanionRequest =
   | { type: 'episode'; episode: string | null }
   | ({ type: 'stream' } & StreamCandidate)
   | { type: 'playhead'; t: number; playing: boolean; rate: number }
+  | { type: 'diagnostic'; requests: string[] }
   | { type: 'lookup'; word: string; sentence: string }
   | {
       type: 'save-word';
@@ -124,6 +127,8 @@ export type OverlayEvent =
 /** Content script -> background. */
 export type OverlayRequest =
   | { type: 'overlay-hello' }
+  /** The page's own code received an HLS playlist (spotted by content). */
+  | { type: 'playlist-seen'; url?: string; text?: string; frameUrl: string }
   | { type: 'to-companion'; payload: CompanionRequest }
   | { type: 'hotkey'; action: HotkeyAction };
 

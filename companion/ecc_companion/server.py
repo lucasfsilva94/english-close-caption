@@ -146,8 +146,14 @@ class CaptionServer:
                 elif kind == "stream" and session is not None:
                     url = str(msg.get("url") or "")
                     headers = msg.get("headers") if isinstance(msg.get("headers"), dict) else {}
+                    text = msg.get("text") if isinstance(msg.get("text"), str) else None
                     if url.startswith(("http://", "https://")):
-                        await loop.run_in_executor(None, session.start_lookahead, url, headers)
+                        await loop.run_in_executor(None, session.start_lookahead, url, headers, text)
+                elif kind == "diagnostic":
+                    requests = [str(r)[:200] for r in (msg.get("requests") or [])][:60]
+                    log.warning("no HLS playlist found in the tab; its last %d requests:", len(requests))
+                    for line in requests:
+                        log.warning("  %s", line)
                 elif kind == "playhead" and session is not None:
                     try:
                         session.set_playhead(float(msg["t"]), bool(msg.get("playing")), float(msg.get("rate") or 1))
